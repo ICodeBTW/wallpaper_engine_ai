@@ -1,0 +1,356 @@
+use std::ffi::CString;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use wallpaper_engine_ai::{
+    we_engine_create_from_config, we_engine_destroy, we_engine_is_muted, we_engine_render,
+    we_engine_resize,
+};
+
+const WIDTH: i32 = 64;
+const HEIGHT: i32 = 36;
+const FRAME_COUNT: u8 = 15;
+
+struct Fixtures {
+    root: PathBuf,
+}
+
+fn fixtures() -> &'static Fixtures {
+    static FIXTURES: OnceLock<Fixtures> = OnceLock::new();
+    FIXTURES.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-fixtures/playlist");
+        fs::create_dir_all(&root).unwrap();
+
+        let a = make_ramp(&root.join("a.mp4"), |n| {
+            let v = 16 + n * 16;
+            [v, v, v]
+        });
+        let b = make_ramp(&root.join("b.mp4"), |_| [240, 16, 16]);
+        let c = make_ramp(&root.join("c.mp4"), |_| [16, 16, 240]);
+
+        let sorted = root.join("sorted");
+        fs::create_dir_all(&sorted).unwrap();
+        for clip in [&c, &b, &a] {
+            fs::copy(clip, sorted.join(clip.file_name().unwrap())).unwrap();
+        }
+        fs::write(sorted.join("corrupt.mp4"), b"not a video file".repeat(64)).unwrap();
+        fs::write(sorted.join("notes.txt"), b"ignore me").unwrap();
+
+        let single = root.join("single");
+        fs::create_dir_all(&single).unwrap();
+        fs::copy(&a, single.join("a.mp4")).unwrap();
+
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+
+        let only_corrupt = root.join("only-corrupt");
+        fs::create_dir_all(&only_corrupt).unwrap();
+        fs::write(only_corrupt.join("bad.mp4"), b"not a video file".repeat(64)).unwrap();
+
+        let configs = root.join("configs");
+        fs::create_dir_all(&configs).unwrap();
+
+        Fixtures { root }
+    })
+}
+
+fn make_ramp(path: &Path, color: impl Fn(u8) -> [u8; 3]) -> PathBuf {
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            "64x36",
+            "-r",
+            "30",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libx264",
+            "-qp",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+        ])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("ffmpeg is required to generate test fixtures");
+    let mut stdin = child.stdin.take().unwrap();
+    for n in 0..FRAME_COUNT {
+        let [r, g, b] = color(n);
+        stdin
+            .write_all(&[r, g, b].repeat((WIDTH * HEIGHT) as usize))
+            .unwrap();
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    path.to_path_buf()
+}
+
+fn clip_dir_line(folder: &str) -> String {
+    format!("clip_dir={}\n", fixtures().root.join(folder).display())
+}
+
+fn write_config(name: &str, body: &str) -> PathBuf {
+    let path = fixtures().root.join("configs").join(name);
+    fs::write(&path, body).unwrap();
+    path
+}
+
+// mpv frame timing is sensitive to CPU contention from parallel test threads.
+static ENGINE_LOCK: Mutex<()> = Mutex::new(());
+
+fn create_from_config(config: &Path) -> *mut std::ffi::c_void {
+    let path = CString::new(config.to_str().unwrap()).unwrap();
+    unsafe { we_engine_create_from_config(path.as_ptr()) }
+}
+
+fn render_next_frame(engine: *mut std::ffi::c_void) -> Vec<u8> {
+    let mut buffer = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rc = unsafe { we_engine_render(engine, buffer.as_mut_ptr(), buffer.len()) };
+        if rc == 0 {
+            return buffer;
+        }
+        assert_eq!(rc, 1, "unexpected render error: {rc}");
+        assert!(Instant::now() < deadline, "timed out waiting for a frame");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn average_channels(buffer: &[u8]) -> (u32, u32, u32) {
+    let (pixels, _) = buffer.as_chunks::<4>();
+    let count = pixels.len() as u32;
+    let sum = pixels.iter().fold((0u32, 0u32, 0u32), |(r, g, b), px| {
+        (r + px[0] as u32, g + px[1] as u32, b + px[2] as u32)
+    });
+    (sum.0 / count, sum.1 / count, sum.2 / count)
+}
+
+fn classify(buffer: &[u8]) -> &'static str {
+    let (r, g, b) = average_channels(buffer);
+    if r > g + 100 && r > b + 100 {
+        "red"
+    } else if b > r + 100 && b > g + 100 {
+        "blue"
+    } else {
+        "gray"
+    }
+}
+
+fn brightness(buffer: &[u8]) -> u32 {
+    let (r, g, b) = average_channels(buffer);
+    (r + g + b) / 3
+}
+
+#[test]
+fn sorted_playlist_cycles_gaplessly_and_skips_bad_files() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config("sorted.conf", &clip_dir_line("sorted"));
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null(), "valid Clip Folder should initialize");
+
+    // Three clips of FRAME_COUNT frames each, three full cycles.
+    let mut runs: Vec<(&str, usize)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while (runs.len() < 9 || runs[8].1 < FRAME_COUNT as usize) && Instant::now() < deadline {
+        let frame = render_next_frame(engine);
+        assert!(
+            brightness(&frame) >= 10,
+            "blank frame in Wallpaper Playlist"
+        );
+        let kind = classify(&frame);
+        if let Some((last, count)) = runs.last_mut()
+            && *last == kind
+        {
+            *count += 1;
+        } else {
+            runs.push((kind, 1));
+        }
+    }
+    unsafe { we_engine_destroy(engine) };
+
+    let expected = [
+        "gray", "red", "blue", "gray", "red", "blue", "gray", "red", "blue",
+    ];
+    assert_eq!(runs.len(), expected.len(), "timed out waiting for cycles");
+    for (index, ((kind, count), expected_kind)) in runs.iter().zip(expected).enumerate() {
+        assert_eq!(*kind, expected_kind, "wrong clip at run {index}");
+        // mpv can drop a frame on VO init or briefly hold one at a demuxer
+        // switch under headless software rendering; larger gaps are failures.
+        assert!(
+            (FRAME_COUNT as usize - 2..=FRAME_COUNT as usize + 2).contains(count),
+            "stalled or dropped frames in run {index}: {count}"
+        );
+    }
+}
+
+#[test]
+fn single_clip_folder_loops_seamlessly() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config("single.conf", &clip_dir_line("single"));
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null(), "single-clip folder should initialize");
+
+    let mut previous: Option<u32> = None;
+    let mut loops = 0usize;
+    let mut frames_in_loop = 0usize;
+    let mut frames_per_loop = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+
+    while loops < 4 && Instant::now() < deadline {
+        let frame = render_next_frame(engine);
+        assert_eq!(classify(&frame), "gray");
+        let value = brightness(&frame);
+        assert!(
+            value >= 10 && value <= 250,
+            "blank or overbright frame: {value}"
+        );
+
+        if let Some(prev) = previous {
+            if value < prev {
+                assert!(
+                    prev >= 220 && value <= 25,
+                    "visible jump at Loop Boundary: {prev} -> {value}"
+                );
+                if loops > 0 {
+                    frames_per_loop.push(frames_in_loop);
+                }
+                frames_in_loop = 0;
+                loops += 1;
+            } else {
+                assert!(value > prev, "stalled or repeated frame: {prev} -> {value}");
+            }
+        }
+        frames_in_loop += 1;
+        previous = Some(value);
+    }
+    unsafe { we_engine_destroy(engine) };
+
+    assert_eq!(frames_per_loop.len(), 3);
+    assert!(
+        frames_per_loop.iter().all(|&n| n == FRAME_COUNT as usize),
+        "inconsistent frames per loop: {frames_per_loop:?}"
+    );
+}
+
+#[test]
+fn audio_is_muted_by_default_and_opt_in_via_config() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let default_config = write_config("default-mute.conf", &clip_dir_line("single"));
+    let engine = create_from_config(&default_config);
+    assert!(!engine.is_null());
+    assert_eq!(unsafe { we_engine_is_muted(engine) }, 1);
+    unsafe { we_engine_destroy(engine) };
+
+    let unmuted_config = write_config(
+        "unmuted.conf",
+        &format!("{}mute=false\n", clip_dir_line("single")),
+    );
+    let engine = create_from_config(&unmuted_config);
+    assert!(!engine.is_null());
+    assert_eq!(unsafe { we_engine_is_muted(engine) }, 0);
+    unsafe { we_engine_destroy(engine) };
+}
+
+#[test]
+fn missing_empty_and_unplayable_folders_fall_back_transparently() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let missing = write_config("missing.conf", &clip_dir_line("does-not-exist"));
+    assert!(create_from_config(&missing).is_null());
+
+    let empty = write_config("empty.conf", &clip_dir_line("empty"));
+    assert!(create_from_config(&empty).is_null());
+
+    let corrupt = write_config("corrupt.conf", &clip_dir_line("only-corrupt"));
+    assert!(create_from_config(&corrupt).is_null());
+
+    let no_clip_dir = write_config("no-clip-dir.conf", "mute=false\n");
+    assert!(create_from_config(&no_clip_dir).is_null());
+}
+
+#[test]
+fn malformed_config_lines_are_tolerated() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config(
+        "malformed.conf",
+        &format!(
+            "# comment\nthis line has no equals sign\nclip_dir = {}\nunknown_key=ignored\n",
+            fixtures().root.join("single").display()
+        ),
+    );
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null(), "valid lines should still be applied");
+    assert_eq!(classify(&render_next_frame(engine)), "gray");
+    unsafe { we_engine_destroy(engine) };
+
+    let only_bad = write_config("only-bad.conf", "no equals sign here\n");
+    assert!(create_from_config(&only_bad).is_null());
+}
+
+#[test]
+fn reloading_picks_up_config_changes() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config("reload.conf", &clip_dir_line("single"));
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null());
+    assert_eq!(classify(&render_next_frame(engine)), "gray");
+    assert_eq!(unsafe { we_engine_is_muted(engine) }, 1);
+    unsafe { we_engine_destroy(engine) };
+
+    fs::write(&config, format!("{}mute=false\n", clip_dir_line("sorted"))).unwrap();
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null());
+    assert_eq!(unsafe { we_engine_is_muted(engine) }, 0);
+    let mut saw_red = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_red && Instant::now() < deadline {
+        saw_red = classify(&render_next_frame(engine)) == "red";
+    }
+    unsafe { we_engine_destroy(engine) };
+    assert!(saw_red, "reloaded config should play the new Clip Folder");
+}
+
+#[test]
+fn cover_fit_and_resize_work_from_config() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config("cover.conf", &clip_dir_line("single"));
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null());
+    assert_eq!(
+        unsafe { we_engine_resize(engine, WIDTH * 2, HEIGHT * 2) },
+        0
+    );
+    let mut buffer = vec![0u8; (WIDTH * 2 * HEIGHT * 2 * 4) as usize];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rc = unsafe { we_engine_render(engine, buffer.as_mut_ptr(), buffer.len()) };
+        if rc == 0 {
+            break;
+        }
+        assert_eq!(rc, 1);
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for resized frame"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        brightness(&buffer) > 10,
+        "resized frame should not be blank"
+    );
+    unsafe { we_engine_destroy(engine) };
+}

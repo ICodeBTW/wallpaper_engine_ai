@@ -3,12 +3,14 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::ptr;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use wallpaper_engine_ai::{
-    we_engine_create, we_engine_destroy, we_engine_is_muted, we_engine_render, we_engine_resize,
+    we_engine_create, we_engine_create_gl, we_engine_destroy, we_engine_is_muted, we_engine_render,
+    we_engine_render_gl, we_engine_resize,
 };
 
 const WIDTH: i32 = 64;
@@ -191,6 +193,24 @@ fn resize_changes_render_dimensions() {
 fn invalid_clip_is_rejected() {
     let path = CString::new("/nonexistent/wallpaper-clip.mp4").unwrap();
     assert!(unsafe { we_engine_create(path.as_ptr()) }.is_null());
+}
+
+#[test]
+fn gl_abi_rejects_mismatched_or_missing_context() {
+    let path = CString::new(fixture_clip_path().to_str().unwrap()).unwrap();
+    let sw_engine = create_engine(&path);
+    assert_eq!(
+        unsafe { we_engine_render_gl(sw_engine, 0, 0, WIDTH, HEIGHT) },
+        -1,
+        "software engine must reject GL FBO rendering"
+    );
+    unsafe { we_engine_destroy(sw_engine) };
+
+    assert!(
+        unsafe { we_engine_create_gl(path.as_ptr(), None, ptr::null_mut(), ptr::null_mut()) }
+            .is_null(),
+        "GL engine requires a proc address resolver"
+    );
 }
 
 #[test]
