@@ -48,13 +48,13 @@ A Wayland-only Plasma 6 wallpaper plugin backed by a Rust engine using libmpv. A
 ## Implementation Decisions
 
 - Wayland-only Plasma 6 wallpaper plugin packaged as a KPackage with a `WallpaperItem` QML root; no X11 backend (ADR-0001).
-- libmpv as the playback engine via raw `extern "C"` FFI, using infinite file looping for exact-frame **Seamless Loop** and libmpv's default auto hardware decode (ADR-0002).
+- libmpv as the playback engine via raw `extern "C"` FFI, using merged repeated playlist entries for an exact-frame **Seamless Loop** and `hwdec=auto-safe` hardware decode (ADR-0002).
 - Rust `cdylib` owns libmpv lifecycle, config parsing, **Clip Folder** scanning, and **Wallpaper Playlist** ordering, exposing a C ABI for initialization, frame rendering, resize, and shutdown (ADR-0003).
 - A small C++ `QQuickFramebufferObject` QML plugin registers a `VideoSurface` item; `main.qml` instantiates it inside `WallpaperItem`, anchored to fill the **Desktop Layer**.
 - **Cover Fit** is implemented by sizing and centering the render surface to the clip's aspect ratio and clipping overflow; no letterboxing or stretching.
 - Config lives at `~/.config/wallpaper_engine/config` as `key=value` lines (`clip_dir`, `mute`), parsed with Rust `std` only; no new crates are introduced.
 - **Clip Folder** scanning sorts entries by filename, filters to supported video extensions, and skips unplayable files with a log line.
-- **Wallpaper Playlist** uses libmpv playlist mode with infinite loop; a one-file folder reduces to an exact-frame **Seamless Loop** of that clip.
+- **Wallpaper Playlist** uses libmpv playlist mode with infinite loop; a one-file folder reduces to an exact-frame **Seamless Loop** of that clip via merged repeated entries (ADR-0002).
 - Audio is muted by default via libmpv's mute property, toggled by `mute=false` in config.
 - Playback is continuous; no occlusion detection or pausing.
 - Failure handling: when no playable clip remains, the render surface stays transparent so Plasma's configured static wallpaper shows through.

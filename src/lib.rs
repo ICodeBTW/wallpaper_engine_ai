@@ -4,15 +4,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const MPV_FORMAT_INT64: i32 = 4;
-const MPV_FORMAT_DOUBLE: i32 = 5;
 const MPV_RENDER_PARAM_INVALID: i32 = 0;
 const MPV_RENDER_PARAM_API_TYPE: i32 = 1;
-
 const MPV_RENDER_PARAM_SW_SIZE: i32 = 17;
 const MPV_RENDER_PARAM_SW_FORMAT: i32 = 18;
 const MPV_RENDER_PARAM_SW_STRIDE: i32 = 19;
 const MPV_RENDER_PARAM_SW_POINTER: i32 = 20;
 const MPV_RENDER_UPDATE_FRAME: u64 = 1;
+
+// Merged repeats give an exact-frame loop without --loop-file=inf's seek,
+// which drops the first frame on every repeat.
+const MERGED_REPEATS: usize = 1000;
 
 #[repr(C)]
 struct MpvRenderParam {
@@ -45,13 +47,6 @@ unsafe extern "C" {
     fn mpv_render_context_render(ctx: *mut c_void, params: *const MpvRenderParam) -> i32;
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WeFrameInfo {
-    pub frame_number: i64,
-    pub playback_time: f64,
-}
-
 struct Engine {
     mpv: *mut c_void,
     render: *mut c_void,
@@ -76,27 +71,34 @@ fn get_int64(mpv: *mut c_void, name: &CStr) -> Option<i64> {
     (rc >= 0).then_some(value)
 }
 
-fn get_double(mpv: *mut c_void, name: &CStr) -> Option<f64> {
-    let mut value = 0.0f64;
-    let rc = unsafe {
-        mpv_get_property(
-            mpv,
-            name.as_ptr(),
-            MPV_FORMAT_DOUBLE,
-            &mut value as *mut _ as *mut c_void,
-        )
-    };
-    (rc >= 0).then_some(value)
+fn load_clip(mpv: *mut c_void, clip_path: &CStr, flag: &CStr) -> bool {
+    let args = [
+        c"loadfile".as_ptr(),
+        clip_path.as_ptr(),
+        flag.as_ptr(),
+        ptr::null(),
+    ];
+    unsafe { mpv_command(mpv, args.as_ptr()) >= 0 }
 }
 
-fn release(engine: *mut Engine) {
+fn cleanup(mpv: *mut c_void, render: *mut c_void) {
+    unsafe {
+        if !render.is_null() {
+            mpv_render_context_free(render);
+        }
+        if !mpv.is_null() {
+            mpv_terminate_destroy(mpv);
+        }
+    }
+}
+
+fn destroy_engine(engine: *mut Engine) {
     if engine.is_null() {
         return;
     }
     unsafe {
         let engine = Box::from_raw(engine);
-        mpv_render_context_free(engine.render);
-        mpv_terminate_destroy(engine.mpv);
+        cleanup(engine.mpv, engine.render);
     }
 }
 
@@ -126,13 +128,13 @@ pub unsafe extern "C" fn we_engine_create(clip_path: *const c_char) -> *mut c_vo
             (c"merge-files", c"yes"),
             (c"loop-playlist", c"inf"),
             (c"mute", c"yes"),
-            (c"untimed", c"yes"),
+            (c"panscan", c"1.0"),
             (c"hwdec", c"auto-safe"),
-            (c"msg-level", c"all=error"),
+            (c"msg-level", c"all=warn"),
         ];
         for (name, value) in options {
             if !set_option(mpv, name, value) {
-                mpv_terminate_destroy(mpv);
+                cleanup(mpv, ptr::null_mut());
                 return ptr::null_mut();
             }
         }
@@ -152,46 +154,23 @@ pub unsafe extern "C" fn we_engine_create(clip_path: *const c_char) -> *mut c_vo
             },
         ];
         if mpv_render_context_create(&mut render, mpv, params.as_ptr()) < 0 {
-            mpv_terminate_destroy(mpv);
+            cleanup(mpv, render);
             return ptr::null_mut();
         }
 
-        if mpv_initialize(mpv) < 0 {
-            mpv_render_context_free(render);
-            mpv_terminate_destroy(mpv);
+        if mpv_initialize(mpv) < 0 || !load_clip(mpv, clip_path, c"replace") {
+            cleanup(mpv, render);
             return ptr::null_mut();
         }
-
-        let load_args = [
-            c"loadfile".as_ptr(),
-            clip_path.as_ptr(),
-            c"replace".as_ptr(),
-            ptr::null(),
-        ];
-        if mpv_command(mpv, load_args.as_ptr()) < 0 {
-            mpv_render_context_free(render);
-            mpv_terminate_destroy(mpv);
-            return ptr::null_mut();
-        }
-        // --loop-file=inf seeks back to the start and drops the clip's first
-        // frame on each repeat. Merging repeated entries into one timeline
-        // plays every frame in order across the Loop Boundary with no seek.
-        let append_args = [
-            c"loadfile".as_ptr(),
-            clip_path.as_ptr(),
-            c"append".as_ptr(),
-            ptr::null(),
-        ];
-        for _ in 0..20 {
-            if mpv_command(mpv, append_args.as_ptr()) < 0 {
-                mpv_render_context_free(render);
-                mpv_terminate_destroy(mpv);
+        for _ in 0..MERGED_REPEATS {
+            if !load_clip(mpv, clip_path, c"append") {
+                cleanup(mpv, render);
                 return ptr::null_mut();
             }
         }
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (mut width, mut height) = (320, 180);
+        let mut dimensions = None;
         while Instant::now() < deadline {
             if let (Some(w), Some(h)) = (
                 get_int64(mpv, c"video-params/w"),
@@ -199,12 +178,15 @@ pub unsafe extern "C" fn we_engine_create(clip_path: *const c_char) -> *mut c_vo
             ) && w > 0
                 && h > 0
             {
-                width = w as i32;
-                height = h as i32;
+                dimensions = Some((w as i32, h as i32));
                 break;
             }
             thread::sleep(Duration::from_millis(1));
         }
+        let Some((width, height)) = dimensions else {
+            cleanup(mpv, render);
+            return ptr::null_mut();
+        };
 
         Box::into_raw(Box::new(Engine {
             mpv,
@@ -229,14 +211,14 @@ pub unsafe extern "C" fn we_engine_resize(engine: *mut c_void, width: i32, heigh
 }
 
 /// # Safety
-/// `engine` must be a live handle, `buffer` must be writable for `buffer_len`
-/// bytes, and `info` must be either null or a valid writable pointer.
+/// `engine` must be a live handle and `buffer` must be writable for `buffer_len`
+/// bytes. Returns 0 when a frame was rendered, 1 when no new frame is ready,
+/// and -1 on error.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn we_engine_render(
     engine: *mut c_void,
     buffer: *mut u8,
     buffer_len: usize,
-    info: *mut WeFrameInfo,
 ) -> i32 {
     if engine.is_null() || buffer.is_null() {
         return -1;
@@ -272,7 +254,6 @@ pub unsafe extern "C" fn we_engine_render(
                 kind: MPV_RENDER_PARAM_SW_POINTER,
                 data: buffer as *mut c_void,
             },
-            /*  */
             MpvRenderParam {
                 kind: MPV_RENDER_PARAM_INVALID,
                 data: ptr::null_mut(),
@@ -280,11 +261,6 @@ pub unsafe extern "C" fn we_engine_render(
         ];
         if mpv_render_context_render(engine.render, params.as_ptr()) < 0 {
             return -1;
-        }
-
-        if !info.is_null() {
-            (*info).frame_number = get_int64(engine.mpv, c"estimated-frame-number").unwrap_or(0);
-            (*info).playback_time = get_double(engine.mpv, c"playback-time").unwrap_or(0.0);
         }
     }
     0
@@ -295,13 +271,13 @@ pub unsafe extern "C" fn we_engine_render(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn we_engine_is_muted(engine: *mut c_void) -> i32 {
     if engine.is_null() {
-        return 0;
+        return 1;
     }
     let engine = unsafe { &*(engine as *const Engine) };
     unsafe {
         let value = mpv_get_property_string(engine.mpv, c"mute".as_ptr());
         if value.is_null() {
-            return 0;
+            return 1;
         }
         let muted = CStr::from_ptr(value).to_bytes() == b"yes";
         mpv_free(value as *mut c_void);
@@ -313,5 +289,5 @@ pub unsafe extern "C" fn we_engine_is_muted(engine: *mut c_void) -> i32 {
 /// `engine` must be a live handle returned by `we_engine_create` or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn we_engine_destroy(engine: *mut c_void) {
-    release(engine as *mut Engine);
+    destroy_engine(engine as *mut Engine);
 }

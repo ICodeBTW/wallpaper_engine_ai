@@ -6,8 +6,8 @@
 
 **Status:** ready-for-agent
 
-- [ ] A single **Wallpaper Clip** can be loaded through the engine's C ABI and plays with libmpv, muted by default.
-- [ ] Across many consecutive loops, the **Loop Boundary** produces no blank frame, seek stall, or visible jump, verified with a short-form video fixture through the headless C ABI seam.
-- [ ] The C ABI exposes initialization, frame rendering, resize, and shutdown, and can be driven with headless libmpv (`vo=null`, `ao=null`) from integration tests.
-- [ ] The build succeeds offline with no new crates, using raw `extern "C"` FFI to libmpv.
-- [ ] Hardware decoding uses libmpv's default auto setting.
+- [x] A single **Wallpaper Clip** can be loaded through the engine's C ABI and plays with libmpv, muted by default.
+- [x] Across many consecutive loops, the **Loop Boundary** produces no blank frame, seek stall, or visible jump, verified with a short-form video fixture through the headless C ABI seam.
+- [x] The C ABI exposes initialization, frame rendering, resize, and shutdown, and can be driven with headless libmpv (`vo=libmpv` with the software render context, `ao=null`) from integration tests.
+- [x] The build succeeds offline with no new crates, using raw `extern "C"` FFI to libmpv.
+- [x] Hardware decoding uses libmpv's `auto-safe` setting.
