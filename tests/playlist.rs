@@ -216,7 +216,7 @@ fn single_clip_folder_loops_seamlessly() {
         assert_eq!(classify(&frame), "gray");
         let value = brightness(&frame);
         assert!(
-            value >= 10 && value <= 250,
+            (10..=250).contains(&value),
             "blank or overbright frame: {value}"
         );
 
