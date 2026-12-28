@@ -7,3 +7,5 @@ edition = "2024"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+libmpv2 = "7.0.1"
+libmpv2-sys = "4.0.1"
