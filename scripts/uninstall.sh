@@ -1,17 +1,20 @@
 #!/bin/sh
 set -eu
 
-PREFIX="${HOME}/.local"
-QML_DIR="${PREFIX}/share/qt6/qml/org/badcannon/videowallpaper"
-ENV_FILE="${HOME}/.config/plasma-workspace/env/wallpaper-engine-qml.sh"
-PACKAGE_ID="org.badcannon.videowallpaper"
+BIN_FILE="${HOME}/.local/bin/wallpaper-engine"
+UNIT_FILE="${HOME}/.config/systemd/user/wallpaper-engine.service"
+DESKTOP_FILE="${HOME}/.local/share/applications/wallpaper-engine-ui.desktop"
+SESSION_FILE="${HOME}/.config/wallpaper_engine/session"
 
-if kpackagetool6 --type Plasma/Wallpaper --show "${PACKAGE_ID}" >/dev/null 2>&1; then
-    kpackagetool6 --type Plasma/Wallpaper --remove "${PACKAGE_ID}"
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop wallpaper-engine.service >/dev/null 2>&1 || true
+    systemctl --user disable wallpaper-engine.service >/dev/null 2>&1 || true
 fi
-rm -rf "${QML_DIR}"
-rmdir "${PREFIX}/share/qt6/qml/org/badcannon" 2>/dev/null || true
-rmdir "${PREFIX}/share/qt6/qml/org" 2>/dev/null || true
-rm -f "${ENV_FILE}"
 
-echo "Removed ${PACKAGE_ID} from ${PREFIX}."
+rm -f "${BIN_FILE}" "${UNIT_FILE}" "${DESKTOP_FILE}" "${SESSION_FILE}"
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+fi
+
+echo "Removed wallpaper-engine; ~/.config/wallpaper_engine/config was left intact."

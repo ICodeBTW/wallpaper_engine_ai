@@ -2,35 +2,60 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-PREFIX="${HOME}/.local"
-ENV_DIR="${HOME}/.config/plasma-workspace/env"
-ENV_FILE="${ENV_DIR}/wallpaper-engine-qml.sh"
-PACKAGE_ID="org.badcannon.videowallpaper"
+BIN_DIR="${HOME}/.local/bin"
+BIN_FILE="${BIN_DIR}/wallpaper-engine"
+UNIT_DIR="${HOME}/.config/systemd/user"
+UNIT_FILE="${UNIT_DIR}/wallpaper-engine.service"
+APPLICATION_DIR="${HOME}/.local/share/applications"
+DESKTOP_FILE="${APPLICATION_DIR}/wallpaper-engine-ui.desktop"
 
-cargo build --release --offline --manifest-path "${ROOT}/Cargo.toml"
-cmake -S "${ROOT}" -B "${ROOT}/build" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
-    -DWALLPAPER_ENGINE_LIB="${ROOT}/target/release/libwallpaper_engine_ai.so"
-cmake --build "${ROOT}/build"
-cmake --install "${ROOT}/build"
+cargo build --release --manifest-path "${ROOT}/Cargo.toml"
 
-if kpackagetool6 --type Plasma/Wallpaper --show "${PACKAGE_ID}" >/dev/null 2>&1; then
-    kpackagetool6 --type Plasma/Wallpaper --upgrade "${ROOT}/wallpaper/${PACKAGE_ID}"
-else
-    kpackagetool6 --type Plasma/Wallpaper --install "${ROOT}/wallpaper/${PACKAGE_ID}"
-fi
+mkdir -p "${BIN_DIR}" "${UNIT_DIR}" "${APPLICATION_DIR}"
+install -m 755 "${ROOT}/target/release/wallpaper-engine" "${BIN_FILE}"
 
-# Qt6 does not add ~/.local/share/qt6/qml to QML2_IMPORT_PATH automatically.
-# Plasma sources ~/.config/plasma-workspace/env/*.sh at session startup.
-mkdir -p "${ENV_DIR}"
-cat > "${ENV_FILE}" <<'EOF'
-# User-local QML import path for org.badcannon.videowallpaper.
-case ":${QML2_IMPORT_PATH:-}:" in
-    *":${HOME}/.local/share/qt6/qml:"*) ;;
-    *) export QML2_IMPORT_PATH="${HOME}/.local/share/qt6/qml${QML2_IMPORT_PATH:+:${QML2_IMPORT_PATH}}" ;;
-esac
+cat > "${UNIT_FILE}" <<EOF
+[Unit]
+Description=Wallpaper Engine daemon
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=${BIN_FILE} daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
 EOF
 
-echo "Installed ${PACKAGE_ID} user-locally under ${PREFIX}."
-echo "Create ~/.config/wallpaper_engine/config with clip_dir=<folder>, then log out and in."
+cat > "${DESKTOP_FILE}" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Wallpaper Engine Settings
+Comment=Configure the Wallpaper Engine and view Engine Status
+Exec=${BIN_FILE} ui
+Icon=video-x-generic
+Terminal=false
+Categories=Settings;
+EOF
+
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user daemon-reload \
+        && systemctl --user enable wallpaper-engine.service \
+        && systemctl --user start wallpaper-engine.service; then
+        echo "Enabled and started wallpaper-engine.service"
+    else
+        echo "warning: could not enable and start wallpaper-engine.service; run:" >&2
+        echo "  systemctl --user daemon-reload && systemctl --user enable --now wallpaper-engine.service" >&2
+    fi
+else
+    echo "warning: systemctl not found; enable and start wallpaper-engine.service manually" >&2
+fi
+
+echo "Installed wallpaper-engine user-locally:"
+echo "  ${BIN_FILE}"
+echo "  ${UNIT_FILE}"
+echo "  ${DESKTOP_FILE}"
+echo "Configure the Engine Configuration in ~/.config/wallpaper_engine/config or with 'wallpaper-engine ui'."

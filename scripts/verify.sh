@@ -1,27 +1,33 @@
 #!/bin/sh
 set -eu
 
-PACKAGE_ID="org.badcannon.videowallpaper"
-QML_ROOT="${HOME}/.local/share/qt6/qml"
-QML_MODULE="${QML_ROOT}/org/badcannon/videowallpaper"
-ENV_FILE="${HOME}/.config/plasma-workspace/env/wallpaper-engine-qml.sh"
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+BIN_FILE="${HOME}/.local/bin/wallpaper-engine"
+UNIT_FILE="${HOME}/.config/systemd/user/wallpaper-engine.service"
+DESKTOP_FILE="${HOME}/.local/share/applications/wallpaper-engine-ui.desktop"
 
-kpackagetool6 --type Plasma/Wallpaper --show "${PACKAGE_ID}" >/dev/null
-echo "OK: KPackage ${PACKAGE_ID} registered user-locally"
-
-test -f "${QML_MODULE}/qmldir"
-test -f "${QML_MODULE}/libvideowallpaperplugin.so"
-test -f "${QML_MODULE}/libwallpaper_engine_ai.so"
-test -f "${ENV_FILE}"
-echo "OK: native QML module and env script installed"
-
-PROBE=$(mktemp)
-trap 'rm -f "${PROBE}"' EXIT
-cat > "${PROBE}" <<'EOF'
-import QtQuick
-import org.badcannon.videowallpaper
-VideoSurface {
-    Component.onCompleted: console.log("OK: Qt6 resolved VideoSurface")
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
 }
-EOF
-QML2_IMPORT_PATH="${QML_ROOT}" QT_QPA_PLATFORM=offscreen qml6 --quit-after 500 "${PROBE}"
+
+test -x "${BIN_FILE}" || fail "installed binary not found or not executable: ${BIN_FILE}"
+echo "OK: installed binary ${BIN_FILE}"
+
+test -f "${UNIT_FILE}" || fail "systemd user unit not found: ${UNIT_FILE}"
+grep -qxF "ExecStart=${BIN_FILE} daemon" "${UNIT_FILE}" \
+    || fail "systemd user unit does not run '${BIN_FILE} daemon'"
+grep -qxF "Restart=on-failure" "${UNIT_FILE}" \
+    || fail "systemd user unit is missing 'Restart=on-failure'"
+echo "OK: systemd user unit ${UNIT_FILE}"
+
+test -f "${DESKTOP_FILE}" || fail "desktop entry not found: ${DESKTOP_FILE}"
+grep -qxF "Exec=${BIN_FILE} ui" "${DESKTOP_FILE}" \
+    || fail "desktop entry does not run '${BIN_FILE} ui'"
+echo "OK: desktop entry ${DESKTOP_FILE}"
+
+"${BIN_FILE}" --help >/dev/null
+echo "OK: ${BIN_FILE} reports usage"
+
+"${ROOT}/scripts/check.sh"
+echo "OK: headless tests passed"
