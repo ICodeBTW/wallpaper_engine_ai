@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wallpaper_engine_ai::{
-    we_engine_create_from_config, we_engine_destroy, we_engine_is_muted, we_engine_render,
-    we_engine_resize,
+    we_engine_create_from_config, we_engine_destroy, we_engine_is_muted, we_engine_is_playing,
+    we_engine_render, we_engine_resize,
 };
 
 const WIDTH: i32 = 64;
@@ -44,6 +44,10 @@ fn fixtures() -> &'static Fixtures {
         let single = root.join("single");
         fs::create_dir_all(&single).unwrap();
         fs::copy(&a, single.join("a.mp4")).unwrap();
+
+        let vertical = root.join("vertical");
+        fs::create_dir_all(&vertical).unwrap();
+        make_vertical_clip(&vertical.join("tall.mp4"));
 
         let empty = root.join("empty");
         fs::create_dir_all(&empty).unwrap();
@@ -96,6 +100,33 @@ fn make_ramp(path: &Path, color: impl Fn(u8) -> [u8; 3]) -> PathBuf {
     }
     drop(stdin);
     assert!(child.wait().unwrap().success());
+    path.to_path_buf()
+}
+
+fn make_vertical_clip(path: &Path) -> PathBuf {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=36x64:r=30",
+            "-t",
+            "0.5",
+            "-c:v",
+            "libx264",
+            "-qp",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+        ])
+        .arg(path)
+        .status()
+        .expect("ffmpeg is required to generate test fixtures");
+    assert!(status.success());
     path.to_path_buf()
 }
 
@@ -154,6 +185,11 @@ fn classify(buffer: &[u8]) -> &'static str {
 fn brightness(buffer: &[u8]) -> u32 {
     let (r, g, b) = average_channels(buffer);
     (r + g + b) / 3
+}
+
+fn left_edge_brightness(buffer: &[u8]) -> u32 {
+    let (pixels, _) = buffer.as_chunks::<4>();
+    pixels[0][0] as u32
 }
 
 #[test]
@@ -280,6 +316,12 @@ fn missing_empty_and_unplayable_folders_fall_back_transparently() {
 
     let no_clip_dir = write_config("no-clip-dir.conf", "mute=false\n");
     assert!(create_from_config(&no_clip_dir).is_null());
+
+    assert_eq!(
+        unsafe { we_engine_is_playing(std::ptr::null_mut()) },
+        0,
+        "a transparent engine reports that nothing is playing"
+    );
 }
 
 #[test]
@@ -353,4 +395,108 @@ fn cover_fit_and_resize_work_from_config() {
         "resized frame should not be blank"
     );
     unsafe { we_engine_destroy(engine) };
+}
+
+#[test]
+fn fit_mode_accepts_cover_and_defaults_to_cover_for_missing_or_unknown_values() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    for (name, fit_line) in [
+        ("fit-cover.conf", "fit_mode=cover\n"),
+        ("fit-missing.conf", ""),
+        ("fit-unknown.conf", "fit_mode=stretch\n"),
+    ] {
+        let config = write_config(name, &format!("{}{fit_line}", clip_dir_line("vertical")));
+        let engine = create_from_config(&config);
+        assert!(!engine.is_null(), "{name} should initialize");
+        let frame = render_next_frame(engine);
+        unsafe { we_engine_destroy(engine) };
+        assert!(
+            left_edge_brightness(&frame) > 200,
+            "{name}: Cover Fit should fill the left edge of the wide surface, got {}",
+            left_edge_brightness(&frame)
+        );
+    }
+}
+
+#[test]
+fn live_reload_applies_config_changes_without_restart() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config("live-reload.conf", &clip_dir_line("single"));
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null(), "single-clip folder should initialize");
+    assert_eq!(unsafe { we_engine_is_muted(engine) }, 1);
+    assert_eq!(classify(&render_next_frame(engine)), "gray");
+
+    // The mtime poll (~500 ms) runs inside the render path, so rendering
+    // frames drives the reload; the config file is rewritten under the same
+    // running engine.
+    thread::sleep(Duration::from_millis(50));
+    let changed_at = Instant::now();
+    fs::write(
+        &config,
+        format!("{}mute=false\nfit_mode=cover\n", clip_dir_line("single")),
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut unmuted_at = None;
+    while unmuted_at.is_none() && Instant::now() < deadline {
+        let _ = render_next_frame(engine);
+        if unsafe { we_engine_is_muted(engine) } == 0 {
+            unmuted_at = Some(changed_at.elapsed());
+        }
+    }
+    let unmuted_at = unmuted_at.expect("live reload should apply Mute without a restart");
+    assert!(
+        unmuted_at < Duration::from_millis(1500),
+        "live reload took {unmuted_at:?}; expected detection within the 500 ms poll interval plus probe time"
+    );
+
+    thread::sleep(Duration::from_millis(50));
+    fs::write(&config, clip_dir_line("sorted")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_red = false;
+    while !saw_red && Instant::now() < deadline {
+        saw_red = classify(&render_next_frame(engine)) == "red";
+    }
+    assert!(
+        saw_red,
+        "live reload should rebuild the Wallpaper Playlist from the new Clip Folder"
+    );
+    assert_eq!(unsafe { we_engine_is_playing(engine) }, 1);
+
+    // A reload that leaves no playable Wallpaper Clips stops playback so the
+    // daemon can leave the Background Surface transparent.
+    thread::sleep(Duration::from_millis(50));
+    fs::write(&config, clip_dir_line("empty")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buffer = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+    while unsafe { we_engine_is_playing(engine) } != 0 && Instant::now() < deadline {
+        let rc = unsafe { we_engine_render(engine, buffer.as_mut_ptr(), buffer.len()) };
+        assert_ne!(rc, -1, "unexpected render error while stopping playback");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        unsafe { we_engine_is_playing(engine) },
+        0,
+        "reloading to an unplayable Clip Folder should stop playback"
+    );
+
+    // And a later reload to a playable folder resumes it.
+    thread::sleep(Duration::from_millis(50));
+    fs::write(&config, clip_dir_line("sorted")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut resumed = false;
+    while !resumed && Instant::now() < deadline {
+        let rc = unsafe { we_engine_render(engine, buffer.as_mut_ptr(), buffer.len()) };
+        assert_ne!(rc, -1, "unexpected render error while resuming playback");
+        resumed = unsafe { we_engine_is_playing(engine) } == 1
+            && classify(&render_next_frame(engine)) == "red";
+        thread::sleep(Duration::from_millis(1));
+    }
+    unsafe { we_engine_destroy(engine) };
+    assert!(
+        resumed,
+        "live reload should resume playback from a playable Clip Folder"
+    );
 }
