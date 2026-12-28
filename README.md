@@ -76,7 +76,7 @@ fit_mode=cover
 
 - `clip_dir` (required for playback): path to the **Clip Folder**. A leading `~/` expands to `$HOME`; otherwise use an absolute path.
 - `mute` (optional, default `true`): set to `false` to opt into clip audio.
-- `fit_mode` (optional, default `cover`): the **Fit Mode**. `cover` is **Cover Fit** — the **Wallpaper Clip** fills the **Desktop Layer** completely and overflow is cropped rather than letterboxed. An unknown value is logged and falls back to `cover`.
+- `fit_mode` (optional, default `cover`): the **Fit Mode**. `cover` is **Cover Fit** — the **Wallpaper Clip** fills the **Desktop Layer** completely and overflow is cropped rather than leaving empty bars. An unknown value is logged and falls back to `cover`.
 
 Blank lines and `#` comments are ignored; malformed lines and unknown keys are logged and skipped. Common clip extensions are accepted (`.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`, and others). **Wallpaper Clips** play in sorted filename order and cycle continuously with seamless transitions; a one-file **Clip Folder** loops that clip seamlessly forever. Corrupt or unsupported files are skipped with a log line. If the config, `clip_dir`, or all clips are missing or unplayable, the **Background Surface** stays transparent so the compositor's own background shows through.
 
@@ -120,7 +120,7 @@ This checks that the installed binary is executable and reports usage, that the 
 On the live Wayland session, also confirm manually:
 
 - A **Background Surface** renders the **Wallpaper Playlist** behind desktop icons and windows on every output, and creates/destroys surfaces on output hotplug.
-- A vertical 9:16 clip fills a 16:9 output without letterboxing (**Cover Fit**).
+- A vertical 9:16 clip fills a 16:9 output with overflow cropped (**Cover Fit**).
 - The **Loop Boundary** has no blank frame, stall, or visible jump (**Seamless Loop**).
 - A missing or unplayable **Clip Folder** leaves the compositor's own background visible.
 - Live reload takes effect when editing **Clip Folder**, **Mute**, or **Fit Mode**.

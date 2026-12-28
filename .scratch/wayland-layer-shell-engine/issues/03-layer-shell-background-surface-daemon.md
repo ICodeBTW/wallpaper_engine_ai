@@ -13,7 +13,7 @@
 - [x] Clean shutdown destroys surfaces and exits 0; SIGTERM is handled.
 - [ ] Manual verification on a live layer-shell compositor (Sway/Hyprland/KWin) confirms rendering behind icons and windows.
 
-## Implementation notes
+## Comments
 
 - `src/daemon.rs` holds the daemon and `src/main.rs` dispatches the `wallpaper-engine daemon` subcommand (the binary is named `wallpaper-engine`).
 - Each **Background Surface** is anchored to all four edges with exclusive zone 0, keyboard interactivity none, an empty input region (never captures input), an empty opaque region (per-pixel alpha), and a zero size so the compositor configures it to the available area. The configured size is scaled by the output's `scale_factor` and advertised with `wl_surface.set_buffer_scale`.
@@ -23,4 +23,5 @@
 - While a **Clip Folder** has no playable **Wallpaper Clip** the daemon still calls `we_engine_render_gl` each tick; that is where the engine reloads an **Engine Configuration** change. A null engine (no playable clips at start) is retried only when the config file's mtime changes, so an unchanging or missing config does not re-probe the folder every poll.
 - `we_engine_is_playing` was added to the C ABI so the daemon can tell an engine that stopped playback (a reload left nothing playable) from one with frames to present. `lib.rs` tracks the flag, and `tests/playlist.rs` covers a live reload to an unplayable **Clip Folder** stopping playback and a later reload resuming it.
 - Signals: `SIGTERM`/`SIGINT` install a `libc::signal` handler that only sets an `AtomicBool`; the tick sees it within 8 ms and shuts the daemon down. `calloop`'s signalfd `Signals` source was dropped after live runs showed the signal left pending and never delivered once libmpv had quit its playback core. `libc` is now a direct dependency for `signal`.
+- Code review fixes: a resize or scale change while a **Background Surface** is transparent re-presents a transparent frame for the new pixel size instead of only pumping the engine. `Renderer::resize` owns the `wl_egl_window`/engine resize, the layer-surface lookup is shared by `closed`/`configure`, and retry/status config-mtime fields are named for what they track. `log_warn` and `config_mtime` are shared with `src/lib.rs`.
 - Live smoke tests on KWin (Plasma 6, NVIDIA): one **Background Surface** created for the output; playlist frames presented; reload to an unplayable **Clip Folder** leaves the surface mapped and transparent; reload back to a playable folder resumes presentation; `SIGTERM` logs the shutdown and exits 0. The visual "behind icons and windows" check is left to the user.

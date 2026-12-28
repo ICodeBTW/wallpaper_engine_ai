@@ -3,7 +3,6 @@
 //! through the engine's OpenGL render path.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -31,8 +30,9 @@ use wayland_egl::WlEglSurface;
 
 use wallpaper_engine_ai::ui::{EngineStatus, UiSession, open_in_browser};
 use wallpaper_engine_ai::{
-    default_config_path, engine_status, engine_status_from_config, we_engine_create_from_config_gl,
-    we_engine_destroy, we_engine_is_playing, we_engine_render_gl, we_engine_resize,
+    config_mtime, default_config_path, engine_status, engine_status_from_config, log_warn,
+    we_engine_create_from_config_gl, we_engine_destroy, we_engine_is_playing, we_engine_render_gl,
+    we_engine_resize,
 };
 
 const SURFACE_NAMESPACE: &str = "wallpaper-engine";
@@ -77,10 +77,6 @@ const EGL_CONTEXT_ATTRIBUTES: [egl::Int; 7] = [
 
 type Egl = egl::DynamicInstance<egl::EGL1_5>;
 
-fn log_warn(message: &str) {
-    eprintln!("wallpaper_engine: {message}");
-}
-
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Async-signal-safe: only stores to an atomic, and the tick checks it.
@@ -100,10 +96,6 @@ fn install_signal_handlers() -> Result<(), String> {
         return Err("cannot handle SIGTERM and SIGINT".to_string());
     }
     Ok(())
-}
-
-fn config_mtime(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).and_then(|meta| meta.modified()).ok()
 }
 
 /// The `ksni` tray icon: left-click opens the **Engine Settings UI**;
@@ -227,8 +219,10 @@ struct Daemon {
     config_path: Option<PathBuf>,
     surfaces: Vec<BackgroundSurface>,
     status: Arc<Mutex<EngineStatus>>,
-    status_ready: bool,
-    status_config_mtime: Option<SystemTime>,
+    /// Whether the status was computed from the config file's current mtime.
+    status_refreshed: bool,
+    /// Config mtime the last config-based status refresh used.
+    status_refreshed_config_mtime: Option<SystemTime>,
     last_poll: Instant,
     last_render: Instant,
     running: bool,
@@ -244,6 +238,7 @@ struct BackgroundSurface {
     logical_size: (u32, u32),
     scale: u32,
     presentation: Presentation,
+    needs_present: bool,
     refresh_interval: Duration,
 }
 
@@ -269,7 +264,7 @@ struct Renderer {
     engine: *mut c_void,
     /// Config mtime at the last engine creation attempt; gates retries so an
     /// unchanged or missing **Engine Configuration** does not re-probe forever.
-    engine_gate: Option<SystemTime>,
+    engine_retry_config_mtime: Option<SystemTime>,
     /// Set after a render failure so a broken surface logs once, not per frame.
     reported_failure: bool,
 }
@@ -358,8 +353,8 @@ pub fn run() -> Result<(), String> {
         config_path: default_config_path(),
         surfaces: Vec::new(),
         status,
-        status_ready: false,
-        status_config_mtime: None,
+        status_refreshed: false,
+        status_refreshed_config_mtime: None,
         last_poll: Instant::now(),
         last_render: Instant::now(),
         running: true,
@@ -435,6 +430,7 @@ impl Daemon {
             logical_size: (0, 0),
             scale: 1,
             presentation: Presentation::Unpresented,
+            needs_present: false,
             refresh_interval: DEFAULT_REFRESH_INTERVAL,
         })
     }
@@ -453,6 +449,12 @@ impl Daemon {
         self.surfaces
             .iter()
             .position(|surface| surface.layer_surface.wl_surface() == wl_surface)
+    }
+
+    fn layer_surface_index(&self, layer: &LayerSurface) -> Option<usize> {
+        self.surfaces
+            .iter()
+            .position(|surface| &surface.layer_surface == layer)
     }
 
     /// Runs every event-loop iteration, at least once per [`TICK_INTERVAL`]:
@@ -508,11 +510,11 @@ impl Daemon {
             return;
         }
         let mtime = self.config_path.as_deref().and_then(config_mtime);
-        if self.status_ready && self.status_config_mtime == mtime {
+        if self.status_refreshed && self.status_refreshed_config_mtime == mtime {
             return;
         }
-        self.status_ready = true;
-        self.status_config_mtime = mtime;
+        self.status_refreshed = true;
+        self.status_refreshed_config_mtime = mtime;
         let status = match self.config_path.as_deref() {
             Some(path) => engine_status_from_config(path),
             None => EngineStatus::default(),
@@ -535,13 +537,13 @@ impl Daemon {
             let Some(renderer) = self.surfaces[index].renderer.as_ref() else {
                 return;
             };
-            renderer.engine.is_null() && renderer.engine_gate != Some(mtime)
+            renderer.engine.is_null() && renderer.engine_retry_config_mtime != Some(mtime)
         };
         if !should_retry {
             return;
         }
         if let Some(renderer) = self.surfaces[index].renderer.as_mut() {
-            renderer.engine_gate = Some(mtime);
+            renderer.engine_retry_config_mtime = Some(mtime);
             renderer.create_engine(wl_display, config_path);
         }
     }
@@ -550,6 +552,7 @@ impl Daemon {
     /// has one, and a transparent frame when nothing is playable.
     fn render_at(&mut self, index: usize) {
         let presentation = self.surfaces[index].presentation;
+        let needs_present = std::mem::take(&mut self.surfaces[index].needs_present);
         let outcome = {
             let Some(renderer) = self.surfaces[index].renderer.as_mut() else {
                 return;
@@ -560,7 +563,7 @@ impl Daemon {
                 } else {
                     Outcome::Unchanged
                 }
-            } else if presentation != Presentation::Transparent {
+            } else if presentation != Presentation::Transparent || needs_present {
                 if renderer.present_transparent_frame() {
                     Outcome::Transparent
                 } else {
@@ -583,10 +586,12 @@ impl Daemon {
                 self.surfaces[index].presentation = Presentation::Playlist;
             }
             Outcome::Transparent => {
-                let label = self.output_label(&self.surfaces[index].output);
-                log_warn(&format!(
-                    "no playable Wallpaper Clips for {label}; leaving it transparent"
-                ));
+                if presentation != Presentation::Transparent {
+                    let label = self.output_label(&self.surfaces[index].output);
+                    log_warn(&format!(
+                        "no playable Wallpaper Clips for {label}; leaving it transparent"
+                    ));
+                }
                 self.surfaces[index].presentation = Presentation::Transparent;
             }
             Outcome::Unchanged => {}
@@ -606,25 +611,19 @@ impl Daemon {
             return;
         }
         let pixel_size = (logical_size.0 * scale, logical_size.1 * scale);
-        if let Some(renderer) = self.surfaces[index].renderer.as_mut() {
-            if renderer.pixel_size != pixel_size {
-                renderer
-                    .wl_egl_window
-                    .resize(pixel_size.0 as i32, pixel_size.1 as i32, 0, 0);
-                renderer.pixel_size = pixel_size;
-                if !renderer.engine.is_null() {
-                    unsafe {
-                        we_engine_resize(renderer.engine, pixel_size.0 as i32, pixel_size.1 as i32)
-                    };
-                }
-            }
-        } else {
+        if self.surfaces[index].renderer.is_none() {
             if let Err(err) = self.create_renderer(index, pixel_size) {
                 log_warn(&format!(
                     "cannot render a Background Surface: {err}; leaving it transparent"
                 ));
                 return;
             }
+        } else if self.surfaces[index]
+            .renderer
+            .as_mut()
+            .is_some_and(|renderer| renderer.resize(pixel_size))
+        {
+            self.surfaces[index].needs_present = true;
         }
         self.render_at(index);
     }
@@ -677,7 +676,7 @@ impl Daemon {
             wl_egl_window,
             pixel_size,
             engine: ptr::null_mut(),
-            engine_gate: config_path.and_then(config_mtime),
+            engine_retry_config_mtime: config_path.and_then(config_mtime),
             reported_failure: false,
         };
         renderer.create_engine(wl_display, config_path);
@@ -694,6 +693,19 @@ enum Outcome {
 }
 
 impl Renderer {
+    fn resize(&mut self, pixel_size: (u32, u32)) -> bool {
+        if self.pixel_size == pixel_size {
+            return false;
+        }
+        self.wl_egl_window
+            .resize(pixel_size.0 as i32, pixel_size.1 as i32, 0, 0);
+        self.pixel_size = pixel_size;
+        if !self.engine.is_null() {
+            unsafe { we_engine_resize(self.engine, pixel_size.0 as i32, pixel_size.1 as i32) };
+        }
+        true
+    }
+
     fn is_playing(&self) -> bool {
         !self.engine.is_null() && unsafe { we_engine_is_playing(self.engine) } != 0
     }
@@ -931,11 +943,7 @@ impl OutputHandler for Daemon {
 
 impl LayerShellHandler for Daemon {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
-        let Some(index) = self
-            .surfaces
-            .iter()
-            .position(|surface| &surface.layer_surface == layer)
-        else {
+        let Some(index) = self.layer_surface_index(layer) else {
             return;
         };
         self.surfaces.remove(index);
@@ -950,11 +958,7 @@ impl LayerShellHandler for Daemon {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        let Some(index) = self
-            .surfaces
-            .iter()
-            .position(|surface| &surface.layer_surface == layer)
-        else {
+        let Some(index) = self.layer_surface_index(layer) else {
             return;
         };
         let output = self.surfaces[index].output.clone();

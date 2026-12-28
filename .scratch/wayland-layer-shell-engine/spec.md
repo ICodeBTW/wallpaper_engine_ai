@@ -16,7 +16,7 @@ A Rust daemon (`wallpaper-engine daemon`) connects to the Wayland compositor via
 4. As a user who plugs in an output, I want a **Background Surface** created for it automatically, so that hotplug just works.
 5. As a user who unplugs an output, I want its **Background Surface** destroyed automatically, so that no stale surfaces remain.
 6. As a user, I want the wallpaper to stay behind icons and windows and never capture input, so that my desktop remains usable.
-7. As a user with a vertical short-form clip on a wide output, I want strict center-crop **Cover Fit**, so that the frame fills the screen without letterboxing.
+7. As a user with a vertical short-form clip on a wide output, I want strict center-crop **Cover Fit**, so that the frame fills the screen with overflow cropped.
 8. As a user of short-form clips, I want an exact-frame **Seamless Loop**, so that there is no blank frame, stall, or visible jump at the **Loop Boundary**.
 9. As a user, I want audio muted by default, so that looping clips do not repeatedly play sound.
 10. As a user, I want to opt into audio through the **Engine Configuration**, so that I can hear a clip when I choose to.

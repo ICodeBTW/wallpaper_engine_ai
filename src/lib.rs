@@ -38,17 +38,24 @@ struct Dimensions {
     height: i32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FitMode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FitMode {
     Cover,
 }
 
 impl FitMode {
-    // panscan zooms the video to fill the render target and crops the
-    // overflow, which is Cover Fit.
+    // panscan zooms the **Wallpaper Clip** to fill the render target and crops
+    // the overflow, which is **Cover Fit**.
     fn panscan(self) -> &'static str {
         match self {
             FitMode::Cover => "1.0",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            FitMode::Cover => "cover",
         }
     }
 }
@@ -108,16 +115,10 @@ impl Engine {
 
     fn apply_config(&mut self, config: Config, scan: ClipScan) {
         if config.mute != self.mute {
-            let was_muted = self.mute;
             self.mute = config.mute;
             let value = if config.mute { "yes" } else { "no" };
             if !set_option_string(self.mpv, "mute", value) {
                 log_warn("failed to apply mute on config reload");
-            }
-            // An engine that started muted ran with the null audio output;
-            // restore mpv's default audio output so unmuting live is audible.
-            if was_muted && !config.mute && self.gl && !set_option_string(self.mpv, "ao", "auto") {
-                log_warn("failed to restore the default audio output on config reload");
             }
         }
         if config.fit_mode != self.fit_mode {
@@ -126,17 +127,29 @@ impl Engine {
                 log_warn("failed to apply fit_mode on config reload");
             }
         }
+        // Refresh **Engine Status** from the latest scan and probe even when
+        // the resolved **Wallpaper Clip** list is unchanged, so fixing a
+        // corrupt clip or adding an unsupported file updates the UI.
+        let clips_changed = scan.clips != self.clips;
+        let (playable, probe_skipped) = probe_clips(&scan.clips);
+        self.skipped_files = merge_skipped(scan.skipped, probe_skipped);
+        self.playable_clip_count = playable.len();
         // A **Wallpaper Playlist** rebuild re-probes the **Clip Folder** and
         // re-issues the merged repeats, so it only runs when the resolved clip
         // list actually changed; a **Mute** or **Fit Mode** edit leaves
         // playback uninterrupted.
-        if scan.clips != self.clips {
-            self.clips = scan.clips;
-            let (playable, mut skipped) = probe_clips(&self.clips);
-            skipped.splice(0..0, scan.skipped);
-            self.skipped_files = skipped;
-            self.playable_clip_count = playable.len();
+        if clips_changed {
             self.playing = apply_playlist(self.mpv, &playable);
+            self.clips = scan.clips;
+        }
+    }
+
+    fn reload_and_has_frame(&mut self) -> bool {
+        self.reload_config_if_changed();
+        unsafe {
+            mpv_sys::mpv_render_context_update(self.render)
+                & (mpv_sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64)
+                != 0
         }
     }
 
@@ -152,16 +165,20 @@ impl Engine {
         if !self.playing {
             return None;
         }
-        let value = unsafe { mpv_sys::mpv_get_property_string(self.mpv, c"path".as_ptr()) };
-        if value.is_null() {
-            return None;
-        }
-        let path = unsafe { CStr::from_ptr(value) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { mpv_sys::mpv_free(value as *mut c_void) };
-        (!path.is_empty()).then_some(path)
+        get_string(self.mpv, c"path")
     }
+}
+
+fn get_string(mpv: *mut mpv_sys::mpv_handle, name: &CStr) -> Option<String> {
+    let value = unsafe { mpv_sys::mpv_get_property_string(mpv, name.as_ptr()) };
+    if value.is_null() {
+        return None;
+    }
+    let text = unsafe { CStr::from_ptr(value) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe { mpv_sys::mpv_free(value as *mut c_void) };
+    (!text.is_empty()).then_some(text)
 }
 
 struct Config {
@@ -170,12 +187,16 @@ struct Config {
     fit_mode: FitMode,
 }
 
-fn log_warn(message: &str) {
+pub fn log_warn(message: &str) {
     eprintln!("wallpaper_engine: {message}");
 }
 
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
 pub fn default_config_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(DEFAULT_CONFIG_RELATIVE))
+    home_dir().map(|home| home.join(DEFAULT_CONFIG_RELATIVE))
 }
 
 /// The persisted **Engine Configuration** exchanged with the **Engine Settings UI**.
@@ -183,7 +204,7 @@ pub fn default_config_path() -> Option<PathBuf> {
 pub struct EngineConfiguration {
     pub clip_dir: Option<String>,
     pub mute: bool,
-    pub fit_mode: String,
+    pub fit_mode: FitMode,
 }
 
 /// Reads the **Engine Configuration** from `path`, applying defaults for
@@ -195,21 +216,13 @@ pub fn read_engine_configuration(path: &Path) -> EngineConfiguration {
             .clip_dir
             .map(|dir| dir.to_string_lossy().into_owned()),
         mute: config.mute,
-        fit_mode: match config.fit_mode {
-            FitMode::Cover => "cover".to_string(),
-        },
+        fit_mode: config.fit_mode,
     }
 }
 
 /// Writes the **Engine Configuration** to `path` atomically: a temporary file
 /// in the same directory is renamed over the destination.
 pub fn write_engine_configuration(path: &Path, config: &EngineConfiguration) -> Result<(), String> {
-    if config.fit_mode != "cover" {
-        return Err(format!(
-            "unsupported fit_mode '{}'; expected cover",
-            config.fit_mode
-        ));
-    }
     if let Some(clip_dir) = &config.clip_dir
         && (clip_dir.contains('\n') || clip_dir.contains('\r'))
     {
@@ -220,7 +233,7 @@ pub fn write_engine_configuration(path: &Path, config: &EngineConfiguration) -> 
         contents.push_str(&format!("clip_dir={clip_dir}\n"));
     }
     contents.push_str(&format!("mute={}\n", config.mute));
-    contents.push_str(&format!("fit_mode={}\n", config.fit_mode));
+    contents.push_str(&format!("fit_mode={}\n", config.fit_mode.as_str()));
     atomic_write(path, contents.as_bytes())
 }
 
@@ -249,11 +262,14 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn expand_home(value: &str) -> PathBuf {
-    if let Some(rest) = value.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
+pub fn expand_home(value: &str) -> PathBuf {
+    if (value == "~" || value.starts_with("~/"))
+        && let Some(home) = home_dir()
     {
-        return PathBuf::from(home).join(rest);
+        return match value.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => home,
+        };
     }
     PathBuf::from(value)
 }
@@ -342,6 +358,9 @@ fn scan_clip_folder(dir: &Path) -> ClipScan {
         if name.starts_with('.') {
             continue;
         }
+        if path.is_dir() {
+            continue;
+        }
         if !path.is_file() {
             log_warn(&format!("skipping {name}: not a regular file"));
             scan.skipped.push(name.into_owned());
@@ -395,8 +414,14 @@ fn clips_from_config(path: &Path, config: &Config) -> ClipScan {
     scan
 }
 
-fn config_mtime(path: &Path) -> Option<SystemTime> {
+pub fn config_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|meta| meta.modified()).ok()
+}
+
+fn merge_skipped(scan_skipped: Vec<String>, probe_skipped: Vec<String>) -> Vec<String> {
+    let mut skipped = scan_skipped;
+    skipped.extend(probe_skipped);
+    skipped
 }
 
 struct EngineSpec {
@@ -476,9 +501,9 @@ fn engine_options(mute: bool, fit_mode: FitMode, gl: bool) -> Vec<(&'static str,
         ("hwdec", "auto-safe"),
         ("msg-level", "all=warn"),
     ];
-    // Headless sw engines and muted playback discard audio; an unmuted GL
-    // engine uses mpv's default audio output so mute=false is audible.
-    if mute || !gl {
+    // Headless software engines discard audio. GL engines keep mpv's default
+    // audio output and rely on the `mute` property so live unmuting is audible.
+    if !gl {
         options.push(("ao", "null"));
     }
     options
@@ -524,14 +549,22 @@ fn get_int64(mpv: *mut mpv_sys::mpv_handle, name: &CStr) -> Option<i64> {
 
 fn wait_for_video_dimensions(
     mpv: *mut mpv_sys::mpv_handle,
+    expected_path: Option<&Path>,
     timeout: Duration,
 ) -> Option<Dimensions> {
+    let expected_path = expected_path.map(|path| path.to_string_lossy().into_owned());
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let (Some(w), Some(h)) = (
-            get_int64(mpv, c"video-params/w"),
-            get_int64(mpv, c"video-params/h"),
-        ) && w > 0
+        let path_matches = match &expected_path {
+            Some(expected) => get_string(mpv, c"path").as_deref() == Some(expected.as_str()),
+            None => true,
+        };
+        if path_matches
+            && let (Some(w), Some(h)) = (
+                get_int64(mpv, c"video-params/w"),
+                get_int64(mpv, c"video-params/h"),
+            )
+            && w > 0
             && h > 0
         {
             return Some(Dimensions {
@@ -616,7 +649,7 @@ fn probe_clips(clips: &[PathBuf]) -> (Vec<&PathBuf>, Vec<String>) {
             skipped.push(skipped_name(clip));
             continue;
         }
-        if wait_for_video_dimensions(mpv.ctx.as_ptr(), PROBE_TIMEOUT).is_some() {
+        if wait_for_video_dimensions(mpv.ctx.as_ptr(), Some(clip), PROBE_TIMEOUT).is_some() {
             playable.push(clip);
         } else {
             log_warn(&format!(
@@ -631,8 +664,7 @@ fn probe_clips(clips: &[PathBuf]) -> (Vec<&PathBuf>, Vec<String>) {
 
 unsafe fn create_engine(spec: &EngineSpec, gl_context: Option<GlContext>) -> *mut c_void {
     let (playable, probe_skipped) = probe_clips(&spec.clips);
-    let mut skipped = spec.skipped.clone();
-    skipped.extend(probe_skipped);
+    let skipped = merge_skipped(spec.skipped.clone(), probe_skipped);
     if playable.is_empty() {
         log_warn("no playable Wallpaper Clips found; leaving render surface transparent");
         return ptr::null_mut();
@@ -717,7 +749,8 @@ unsafe fn create_engine(spec: &EngineSpec, gl_context: Option<GlContext>) -> *mu
         return ptr::null_mut();
     }
 
-    let Some(dimensions) = wait_for_video_dimensions(engine.mpv, Duration::from_secs(3)) else {
+    let Some(dimensions) = wait_for_video_dimensions(engine.mpv, None, Duration::from_secs(3))
+    else {
         log_warn("timed out waiting for video dimensions");
         return ptr::null_mut();
     };
@@ -745,8 +778,7 @@ pub fn engine_status_from_config(path: &Path) -> ui::EngineStatus {
     let config = load_config(path);
     let scan = clips_from_config(path, &config);
     let (playable, probe_skipped) = probe_clips(&scan.clips);
-    let mut skipped = scan.skipped;
-    skipped.extend(probe_skipped);
+    let skipped = merge_skipped(scan.skipped, probe_skipped);
     ui::EngineStatus {
         playable_clip_count: playable.len(),
         skipped_files: skipped,
@@ -754,18 +786,45 @@ pub fn engine_status_from_config(path: &Path) -> ui::EngineStatus {
     }
 }
 
+unsafe fn clip_path_from_c(clip_path: *const c_char) -> Option<PathBuf> {
+    if clip_path.is_null() {
+        return None;
+    }
+    let clip_path = unsafe { CStr::from_ptr(clip_path) };
+    if clip_path.to_bytes().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(clip_path.to_bytes())))
+}
+
+unsafe fn create_gl_engine(
+    spec: &EngineSpec,
+    get_proc_address: Option<GetProcAddressFn>,
+    get_proc_address_ctx: *mut c_void,
+    wl_display: *mut c_void,
+) -> *mut c_void {
+    let Some(get_proc_address) = get_proc_address else {
+        return ptr::null_mut();
+    };
+    unsafe {
+        create_engine(
+            spec,
+            Some(GlContext {
+                get_proc_address,
+                get_proc_address_ctx,
+                wl_display,
+            }),
+        )
+    }
+}
+
 /// # Safety
 /// `clip_path` must be a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn we_engine_create(clip_path: *const c_char) -> *mut c_void {
-    if clip_path.is_null() {
+    let Some(clip) = (unsafe { clip_path_from_c(clip_path) }) else {
         return ptr::null_mut();
-    }
-    let clip_path = unsafe { CStr::from_ptr(clip_path) };
-    if clip_path.to_bytes().is_empty() {
-        return ptr::null_mut();
-    }
-    let clip = PathBuf::from(OsStr::from_bytes(clip_path.to_bytes()));
+    };
     let spec = EngineSpec::from_clip(clip);
     unsafe { create_engine(&spec, None) }
 }
@@ -781,28 +840,11 @@ pub unsafe extern "C" fn we_engine_create_gl(
     get_proc_address_ctx: *mut c_void,
     wl_display: *mut c_void,
 ) -> *mut c_void {
-    if clip_path.is_null() {
-        return ptr::null_mut();
-    }
-    let Some(get_proc_address) = get_proc_address else {
+    let Some(clip) = (unsafe { clip_path_from_c(clip_path) }) else {
         return ptr::null_mut();
     };
-    let clip_path = unsafe { CStr::from_ptr(clip_path) };
-    if clip_path.to_bytes().is_empty() {
-        return ptr::null_mut();
-    }
-    let clip = PathBuf::from(OsStr::from_bytes(clip_path.to_bytes()));
     let spec = EngineSpec::from_clip(clip);
-    unsafe {
-        create_engine(
-            &spec,
-            Some(GlContext {
-                get_proc_address,
-                get_proc_address_ctx,
-                wl_display,
-            }),
-        )
-    }
+    unsafe { create_gl_engine(&spec, get_proc_address, get_proc_address_ctx, wl_display) }
 }
 
 /// # Safety
@@ -826,20 +868,8 @@ pub unsafe extern "C" fn we_engine_create_from_config_gl(
     get_proc_address_ctx: *mut c_void,
     wl_display: *mut c_void,
 ) -> *mut c_void {
-    let Some(get_proc_address) = get_proc_address else {
-        return ptr::null_mut();
-    };
     let spec = unsafe { EngineSpec::from_config(config_path) };
-    unsafe {
-        create_engine(
-            &spec,
-            Some(GlContext {
-                get_proc_address,
-                get_proc_address_ctx,
-                wl_display,
-            }),
-        )
-    }
+    unsafe { create_gl_engine(&spec, get_proc_address, get_proc_address_ctx, wl_display) }
 }
 
 /// # Safety
@@ -871,20 +901,15 @@ pub unsafe extern "C" fn we_engine_render(
     if engine.gl {
         return -1;
     }
-    engine.reload_config_if_changed();
     let required = (engine.dimensions.width as usize) * (engine.dimensions.height as usize) * 4;
     if required == 0 || buffer_len < required {
         return -1;
     }
+    if !engine.reload_and_has_frame() {
+        return 1;
+    }
 
     unsafe {
-        if mpv_sys::mpv_render_context_update(engine.render)
-            & (mpv_sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64)
-            == 0
-        {
-            return 1;
-        }
-
         let size = [engine.dimensions.width, engine.dimensions.height];
         let format = c"rgb0";
         let stride = (engine.dimensions.width as usize) * 4;
@@ -935,16 +960,11 @@ pub unsafe extern "C" fn we_engine_render_gl(
     if !engine.gl {
         return -1;
     }
-    engine.reload_config_if_changed();
+    if !engine.reload_and_has_frame() {
+        return 1;
+    }
 
     unsafe {
-        if mpv_sys::mpv_render_context_update(engine.render)
-            & (mpv_sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64)
-            == 0
-        {
-            return 1;
-        }
-
         let target = mpv_sys::mpv_opengl_fbo {
             fbo,
             w: width,

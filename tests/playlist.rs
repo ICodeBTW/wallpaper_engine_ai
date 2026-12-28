@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wallpaper_engine_ai::{
-    we_engine_create_from_config, we_engine_destroy, we_engine_is_muted, we_engine_is_playing,
-    we_engine_render, we_engine_resize,
+    engine_status, engine_status_from_config, we_engine_create_from_config, we_engine_destroy,
+    we_engine_is_muted, we_engine_is_playing, we_engine_render, we_engine_resize,
 };
 
 const WIDTH: i32 = 64;
@@ -44,6 +44,12 @@ fn fixtures() -> &'static Fixtures {
         let single = root.join("single");
         fs::create_dir_all(&single).unwrap();
         fs::copy(&a, single.join("a.mp4")).unwrap();
+
+        let status = root.join("status");
+        fs::create_dir_all(status.join("nested")).unwrap();
+        fs::copy(&a, status.join("clip.mp4")).unwrap();
+        fs::copy(&a, status.join("nested/inside.mp4")).unwrap();
+        fs::write(status.join("notes.txt"), b"ignore me").unwrap();
 
         let vertical = root.join("vertical");
         fs::create_dir_all(&vertical).unwrap();
@@ -416,6 +422,64 @@ fn fit_mode_accepts_cover_and_defaults_to_cover_for_missing_or_unknown_values() 
             left_edge_brightness(&frame)
         );
     }
+}
+
+#[test]
+fn engine_status_ignores_subdirectories_and_reports_unsupported_files() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config("status-folder.conf", &clip_dir_line("status"));
+    let status = engine_status_from_config(&config);
+    assert_eq!(status.playable_clip_count, 1);
+    assert_eq!(status.skipped_files, vec!["notes.txt".to_string()]);
+}
+
+#[test]
+fn live_reload_refreshes_engine_status_without_rebuilding_the_playlist() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let folder = fixtures().root.join("status-reload");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let source = fixtures().root.join("single/a.mp4");
+    fs::copy(&source, folder.join("clip.mp4")).unwrap();
+    fs::write(folder.join("repair.mp4"), b"not a video file".repeat(64)).unwrap();
+    let body = format!("clip_dir={}\n", folder.display());
+    let config = write_config("status-reload.conf", &body);
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null(), "playable clip should start the engine");
+    let status = unsafe { engine_status(engine) };
+    assert_eq!(status.playable_clip_count, 1);
+    assert_eq!(status.skipped_files, vec!["repair.mp4".to_string()]);
+
+    fs::copy(&source, folder.join("repair.mp4")).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    fs::write(&config, &body).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let mut repaired = false;
+    while !repaired && Instant::now() < deadline {
+        let _ = render_next_frame(engine);
+        let status = unsafe { engine_status(engine) };
+        repaired = status.playable_clip_count == 2 && status.skipped_files.is_empty();
+    }
+    assert!(
+        repaired,
+        "status should refresh after a corrupt file is fixed"
+    );
+
+    fs::write(folder.join("notes.txt"), b"notes").unwrap();
+    thread::sleep(Duration::from_millis(50));
+    fs::write(&config, &body).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(7);
+    let mut unsupported_reported = false;
+    while !unsupported_reported && Instant::now() < deadline {
+        let _ = render_next_frame(engine);
+        let status = unsafe { engine_status(engine) };
+        unsupported_reported = status.skipped_files == vec!["notes.txt".to_string()];
+    }
+    unsafe { we_engine_destroy(engine) };
+    assert!(
+        unsupported_reported,
+        "status should refresh skipped files from the Clip Folder scan on config reload"
+    );
 }
 
 #[test]
