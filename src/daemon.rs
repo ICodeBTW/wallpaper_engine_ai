@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use calloop::EventLoop;
 use khronos_egl as egl;
+use ksni::blocking::TrayMethods;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, Region};
 use smithay_client_toolkit::output::{Mode, OutputHandler, OutputInfo, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
@@ -28,7 +29,7 @@ use wayland_client::protocol::{wl_output, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_egl::WlEglSurface;
 
-use wallpaper_engine_ai::ui::{EngineStatus, UiSession};
+use wallpaper_engine_ai::ui::{EngineStatus, UiSession, open_in_browser};
 use wallpaper_engine_ai::{
     default_config_path, engine_status, engine_status_from_config, we_engine_create_from_config_gl,
     we_engine_destroy, we_engine_is_playing, we_engine_render_gl, we_engine_resize,
@@ -103,6 +104,77 @@ fn install_signal_handlers() -> Result<(), String> {
 
 fn config_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|meta| meta.modified()).ok()
+}
+
+/// The `ksni` tray icon: left-click opens the **Engine Settings UI**;
+/// right-click offers **Configure…** and **Quit**.
+struct EngineTray {
+    settings_url: Option<String>,
+}
+
+impl EngineTray {
+    fn open_settings_ui(url: Option<String>) {
+        let Some(url) = url else {
+            log_warn("the Engine Settings UI is unavailable; cannot open it from the tray");
+            return;
+        };
+        // `xdg-open` may wait for the browser, so keep it off the tray callback.
+        std::thread::spawn(move || {
+            if let Err(err) = open_in_browser(&url) {
+                log_warn(&format!("cannot open the Engine Settings UI: {err}"));
+            }
+        });
+    }
+}
+
+impl ksni::Tray for EngineTray {
+    fn id(&self) -> String {
+        "wallpaper-engine".into()
+    }
+
+    fn title(&self) -> String {
+        "Wallpaper Engine".into()
+    }
+
+    fn icon_name(&self) -> String {
+        "video-x-generic".into()
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
+        Self::open_settings_ui(self.settings_url.clone());
+    }
+
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::StandardItem;
+        let settings_url = self.settings_url.clone();
+        vec![
+            StandardItem {
+                label: "Configure…".into(),
+                activate: Box::new(move |_this, _token| {
+                    Self::open_settings_ui(settings_url.clone())
+                }),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Quit".into(),
+                activate: Box::new(|_this, _token| {
+                    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+
+    fn tray_unavailable(&self, reason: ksni::Error) -> bool {
+        log_warn(&format!("tray is unavailable: {reason}"));
+        true
+    }
+
+    fn tray_available(&self) {
+        log_warn("tray is available");
+    }
 }
 
 fn current_mode(info: &OutputInfo) -> Option<&Mode> {
@@ -259,6 +331,21 @@ pub fn run() -> Result<(), String> {
         }
     };
 
+    let engine_tray = EngineTray {
+        settings_url: _settings_ui.as_ref().map(UiSession::url),
+    };
+    // Best-effort: a missing tray watcher is reported by `tray_unavailable`
+    // while the icon registers once a watcher starts later.
+    let _tray_handle = match engine_tray.assume_sni_available(true).spawn() {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            log_warn(&format!(
+                "tray is unavailable: {err}; continuing without a tray icon"
+            ));
+            None
+        }
+    };
+
     let mut daemon = Daemon {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -373,7 +460,7 @@ impl Daemon {
     /// for an engine that has no playable **Wallpaper Clips** yet.
     fn tick(&mut self) {
         if SHUTDOWN_REQUESTED.swap(false, Ordering::Relaxed) {
-            log_warn("received SIGTERM or SIGINT; destroying Background Surfaces");
+            log_warn("shutdown requested; destroying Background Surfaces");
             self.running = false;
             return;
         }

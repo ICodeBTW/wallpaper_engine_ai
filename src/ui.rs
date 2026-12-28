@@ -471,6 +471,11 @@ impl UiSession {
     pub fn port(&self) -> u16 {
         self.server.port()
     }
+
+    /// The tokenized URL of the running **Engine Settings UI**.
+    pub fn url(&self) -> String {
+        engine_settings_url(self.server.port(), self.server.token())
+    }
 }
 
 impl Drop for UiSession {
