@@ -1,6 +1,6 @@
 # 03: Layer-shell Background Surface daemon
 
-**What to build:** `wallpaper-engine daemon` connects to Wayland via `smithay-client-toolkit`, `wayland-client`, and `wayland-protocols-wlr`, binds `zwlr_layer_shell_v1`, creates one **Background Surface** per `wl_output` on the background layer, sets up EGL/GL (`khronos-egl`, `wayland-egl`, `gl`) and renders the engine through `libmpv2`'s OpenGL render context, handles output hotplug, and shuts down cleanly.
+**What to build:** `wallpaper-engine daemon` connects to Wayland via `smithay-client-toolkit`, `wayland-client`, and `wayland-protocols-wlr`, binds `zwlr_layer_shell_v1`, creates one **Background Surface** per `wl_output` on the background layer, sets up EGL/GL (`khronos-egl`, `wayland-egl`, `gl`) and renders the engine through the engine's OpenGL render context, handles output hotplug, and shuts down cleanly.
 
 **Blocked by:** 01, 02
 

@@ -6,25 +6,25 @@ The video wallpaper engine is currently a Plasma 6 KPackage plugin with a C++ Qt
 
 ## Solution
 
-A Rust daemon (`wallpaper-engine daemon`) connects to the Wayland compositor via `smithay-client-toolkit`, creates one **Background Surface** per output on the `zwlr_layer_shell_v1` background layer, and renders the **Wallpaper Playlist** from a **Clip Folder** with libmpv (`libmpv2` plus EGL/GL) using an exact-frame **Seamless Loop** and **Cover Fit**. The **Engine Configuration** stays in `~/.config/wallpaper_engine/config` (`clip_dir`, `mute`, `fit_mode`) and is reloaded live. A local web **Engine Settings UI** served on `127.0.0.1:8765` lets the user pick the **Clip Folder**, toggle **Mute**, choose **Fit Mode**, and view **Engine Status**. A `ksni` tray icon offers **Configure…** and **Quit**. The daemon runs as a systemd user service. The Plasma KPackage plugin, C++ QML shim, and CMake build are retired.
+A Rust daemon (`wallpaper-engine daemon`) connects to the Wayland compositor via `smithay-client-toolkit`, creates one **Background Surface** per output on the `zwlr_layer_shell_v1` background layer, and renders the **Wallpaper Playlist** from a **Clip Folder** with libmpv (`libmpv2`/`libmpv2-sys` plus EGL/GL) using an exact-frame **Seamless Loop** and **Cover Fit**. The **Engine Configuration** stays in `~/.config/wallpaper_engine/config` (`clip_dir`, `mute`, `fit_mode`) and is reloaded live. A local web **Engine Settings UI** served on `127.0.0.1:8765` lets the user pick the **Clip Folder**, toggle **Mute**, choose **Fit Mode**, and view **Engine Status**. A `ksni` tray icon offers **Configure…** and **Quit**. The daemon runs as a systemd user service. The Plasma KPackage plugin, C++ QML shim, and CMake build are retired.
 
 ## User Stories
 
 1. As a Wayland user on a wlroots-based compositor, I want a video wallpaper behind desktop icons and windows, so that my desktop feels alive.
 2. As a Plasma 6 user, I want the same engine to work through KWin's layer-shell support, so that I do not need a Plasma-specific plugin.
-3. As a user with multiple monitors, I want one **Background Surface** per output, so that every monitor shows the wallpaper.
-4. As a user who plugs in a monitor, I want a **Background Surface** created for it automatically, so that hotplug just works.
-5. As a user who unplugs a monitor, I want its **Background Surface** destroyed automatically, so that no stale surfaces remain.
+3. As a user with multiple outputs, I want one **Background Surface** per output, so that every output shows the wallpaper.
+4. As a user who plugs in an output, I want a **Background Surface** created for it automatically, so that hotplug just works.
+5. As a user who unplugs an output, I want its **Background Surface** destroyed automatically, so that no stale surfaces remain.
 6. As a user, I want the wallpaper to stay behind icons and windows and never capture input, so that my desktop remains usable.
-7. As a user with a vertical short-form clip on a wide monitor, I want strict center-crop **Cover Fit**, so that the frame fills the screen without letterboxing.
+7. As a user with a vertical short-form clip on a wide output, I want strict center-crop **Cover Fit**, so that the frame fills the screen without letterboxing.
 8. As a user of short-form clips, I want an exact-frame **Seamless Loop**, so that there is no blank frame, stall, or visible jump at the **Loop Boundary**.
 9. As a user, I want audio muted by default, so that looping clips do not repeatedly play sound.
 10. As a user, I want to opt into audio through the **Engine Configuration**, so that I can hear a clip when I choose to.
-11. As a user, I want clips in the **Clip Folder** played in sorted filename order and cycled gaplessly, so that the sequence is predictable.
+11. As a user, I want clips in the **Clip Folder** played in sorted filename order and cycled seamlessly, so that the sequence is predictable.
 12. As a user with a single clip in the **Clip Folder**, I want that clip to loop seamlessly forever.
 13. As a user, I want corrupt or unsupported files skipped with a log line, so that one bad file does not stop playback.
 14. As a user, I want a missing, empty, or fully unplayable **Clip Folder** to leave the compositor's own background visible, so that my desktop never goes black.
-15. As a user, I want to edit the **Engine Configuration** by hand as plain `key=value` lines, so that I can configure the engine without a GUI.
+15. As a user, I want to edit the **Engine Configuration** by hand as plain `key=value` lines, so that I can configure the engine without the **Engine Settings UI**.
 16. As a user, I want config changes picked up live without restarting the daemon, so that applying a change is immediate.
 17. As a user, I want a browser-based **Engine Settings UI**, so that I can configure the engine from any compositor without a native toolkit.
 18. As a user, I want the **Engine Settings UI** to pick a **Clip Folder** with a text field and a directory browser, so that I do not have to type long paths.
@@ -47,9 +47,9 @@ A Rust daemon (`wallpaper-engine daemon`) connects to the Wayland compositor via
 
 - Target every compositor implementing `zwlr_layer_shell_v1` (wlroots-based compositors and KWin/Plasma 6); GNOME/Mutter is excluded (ADR-0004).
 - Retire the Plasma KPackage plugin, the C++ QML shim, and the CMake build; all repository code is Rust (ADR-0004, ADR-0007).
-- Use crates from crates.io: `smithay-client-toolkit`, `wayland-client`, `wayland-protocols-wlr`, and `calloop` for the **Background Surface**; `ksni` for the tray; `tiny_http`, `serde`, and `serde_json` for the **Engine Settings UI**; `getrandom` for the session token; `libmpv2` with `khronos-egl`, `wayland-egl`, and `gl` for OpenGL rendering (ADR-0007).
+- Use crates from crates.io: `smithay-client-toolkit`, `wayland-client`, `wayland-protocols-wlr`, and `calloop` for the **Background Surface**; `ksni` for the tray; `tiny_http`, `serde`, and `serde_json` for the **Engine Settings UI**; `getrandom` for the session token; `libmpv2`/`libmpv2-sys` with `khronos-egl`, `wayland-egl`, and `gl` for OpenGL rendering (ADR-0007).
 - Keep libmpv's merged repeated playlist entries for the exact-frame **Seamless Loop** (ADR-0002).
-- The daemon renders through the OpenGL path (`libmpv2` safe render API with `WaylandDisplay`, `OpenGLInitParams`, and `FBO`); the software render path remains only as the headless test seam via `libmpv2-sys` generated bindings.
+- The engine uses `libmpv2-sys` generated bindings for mpv lifecycle, options, commands, properties, and both render contexts (created before `mpv_initialize`); `libmpv2`'s safe `Mpv` is used for probing. The software render path remains only as the headless test seam.
 - `wayland-client` uses its `system` feature to link libwayland-client so `wayland-egl` can create a `wl_egl_window` from the `wl_surface`.
 - One **Background Surface** per output, all showing the same **Wallpaper Playlist**; `wl_output` add/remove creates and destroys surfaces dynamically.
 - Each **Background Surface** is on the background layer, anchored to all edges, with exclusive zone 0 and keyboard interactivity none.
@@ -59,7 +59,7 @@ A Rust daemon (`wallpaper-engine daemon`) connects to the Wayland compositor via
 - One binary `wallpaper-engine` with `daemon` and `ui` subcommands.
 - The daemon serves the **Engine Settings UI** and JSON API on `127.0.0.1:8765` (`WALLPAPER_ENGINE_PORT` overrides the port). API requests require a per-session token generated at daemon start; `wallpaper-engine ui` opens the browser at the tokenized URL.
 - API endpoints: `GET /` (embedded UI), `GET /api/status` (**Engine Status**), `GET /api/config`, `POST /api/config` (atomic write), `GET /api/fs?path=...` (directories only).
-- **Engine Settings UI** capabilities: **Clip Folder** text field plus directory browser, **Mute** toggle, **Fit Mode** dropdown (`cover`), and **Engine Status** (playable clip count, skipped files, current **Wallpaper Clip**). No shuffle, per-clip audio, or per-monitor overrides.
+- **Engine Settings UI** capabilities: **Clip Folder** text field plus directory browser, **Mute** toggle, **Fit Mode** dropdown (`cover`), and **Engine Status** (playable clip count, skipped files, current **Wallpaper Clip**). No shuffle, per-clip audio, or per-output overrides.
 - Tray icon via `ksni` (blocking feature) with a theme icon name; left-click opens the **Engine Settings UI**; right-click menu has **Configure…** and **Quit**; best-effort with `assume_sni_available(true)` so the icon appears when the watcher starts later.
 - Lifecycle: systemd user service `wallpaper-engine.service` with `Restart=on-failure`; compositor `exec-once` documented as an alternative.
 - Install: `scripts/install.sh` builds with Cargo, installs `~/.local/bin/wallpaper-engine`, the systemd user unit, and `~/.local/share/applications/wallpaper-engine-ui.desktop`; `uninstall.sh` removes those and leaves the config intact.
@@ -77,7 +77,7 @@ A Rust daemon (`wallpaper-engine daemon`) connects to the Wayland compositor via
 
 - GNOME/Mutter support.
 - X11 support.
-- Per-output configuration and per-monitor clips.
+- Per-output configuration and per-output clips.
 - Shuffle, playback history, and per-clip audio.
 - Fit modes other than **Cover Fit**.
 - Native GTK4/Qt settings UI.
@@ -89,7 +89,7 @@ A Rust daemon (`wallpaper-engine daemon`) connects to the Wayland compositor via
 
 - This feature supersedes `.scratch/plasma-video-wallpaper/` (the Plasma KPackage plugin, C++ QML shim, and CMake build).
 - `smithay-client-toolkit` is used with `default-features = false, features = ["calloop"]` to avoid the `xkbcommon` dependency.
-- `libmpv2`'s safe `RenderContext::render` supports OpenGL FBO only; the software render params used by headless tests come from `libmpv2-sys` generated bindings.
+- `libmpv2::Mpv` always calls `mpv_initialize` before a render context can be created, which caused repeated frames at the **Loop Boundary**; the engine therefore uses `libmpv2-sys` generated bindings for both render paths and creates the render context before `mpv_initialize`.
 - `ksni`'s `assume_sni_available(true)` covers a tray host that starts after the daemon.
 - libmpv requires `LC_NUMERIC` to be `C`; pure Rust does not change the locale, so no `setlocale` call is needed.
 - The build now fetches crates from crates.io and is no longer offline.

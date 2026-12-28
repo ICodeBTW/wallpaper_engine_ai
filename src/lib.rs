@@ -7,9 +7,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use libmpv2::Mpv;
-use libmpv2::render::{
-    OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType, mpv_render_update,
-};
 use libmpv2_sys as mpv_sys;
 
 // Merged repeats give an exact-frame loop without --loop-file=inf's seek,
@@ -25,69 +22,36 @@ const SUPPORTED_EXTENSIONS: &[&str] = &[
 
 type GetProcAddressFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
 
-struct ProcAddressResolver {
+struct GlContext {
     get_proc_address: GetProcAddressFn,
-    ctx: *mut c_void,
+    get_proc_address_ctx: *mut c_void,
+    wl_display: *mut c_void,
 }
 
-fn resolve_proc_address(ctx: &ProcAddressResolver, name: &str) -> *mut c_void {
-    let Ok(name) = CString::new(name) else {
-        return ptr::null_mut();
-    };
-    unsafe { (ctx.get_proc_address)(ctx.ctx, name.as_ptr()) }
-}
-
-struct MpvOwner(*mut Mpv);
-
-impl MpvOwner {
-    fn new(mpv: Mpv) -> Self {
-        Self(Box::into_raw(Box::new(mpv)))
-    }
-
-    fn get(&self) -> &'static Mpv {
-        unsafe { &*self.0 }
-    }
-}
-
-impl Drop for MpvOwner {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { drop(Box::from_raw(self.0)) };
-        }
-    }
-}
-
-enum Backend {
-    Sw {
-        mpv: *mut mpv_sys::mpv_handle,
-        render: *mut mpv_sys::mpv_render_context,
-    },
-    Gl {
-        // Declared before `mpv` so the render context is freed first.
-        render: RenderContext<'static>,
-        mpv: MpvOwner,
-    },
-}
-
-impl Drop for Backend {
-    fn drop(&mut self) {
-        if let Backend::Sw { mpv, render } = self {
-            unsafe {
-                if !(*render).is_null() {
-                    mpv_sys::mpv_render_context_free(*render);
-                }
-                if !(*mpv).is_null() {
-                    mpv_sys::mpv_terminate_destroy(*mpv);
-                }
-            }
-        }
-    }
+#[derive(Clone, Copy)]
+struct Dimensions {
+    width: i32,
+    height: i32,
 }
 
 struct Engine {
-    backend: Backend,
-    width: i32,
-    height: i32,
+    mpv: *mut mpv_sys::mpv_handle,
+    render: *mut mpv_sys::mpv_render_context,
+    gl: bool,
+    dimensions: Dimensions,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.render.is_null() {
+                mpv_sys::mpv_render_context_free(self.render);
+            }
+            if !self.mpv.is_null() {
+                mpv_sys::mpv_terminate_destroy(self.mpv);
+            }
+        }
+    }
 }
 
 struct Config {
@@ -237,7 +201,37 @@ fn path_to_cstring(path: &Path) -> Option<CString> {
     CString::new(path.as_os_str().as_bytes()).ok()
 }
 
-fn load_clip_sw(mpv: *mut mpv_sys::mpv_handle, clip_path: &Path, flag: &CStr) -> bool {
+fn set_option_string(mpv: *mut mpv_sys::mpv_handle, name: &str, value: &str) -> bool {
+    let Ok(name) = CString::new(name) else {
+        return false;
+    };
+    let Ok(value) = CString::new(value) else {
+        return false;
+    };
+    unsafe { mpv_sys::mpv_set_property_string(mpv, name.as_ptr(), value.as_ptr()) >= 0 }
+}
+
+fn engine_options(mute: bool, gl: bool) -> Vec<(&'static str, &'static str)> {
+    let mut options = vec![
+        ("config", "no"),
+        ("vo", "libmpv"),
+        ("loop-file", "no"),
+        ("merge-files", "yes"),
+        ("loop-playlist", "inf"),
+        ("mute", if mute { "yes" } else { "no" }),
+        ("panscan", "1.0"),
+        ("hwdec", "auto-safe"),
+        ("msg-level", "all=warn"),
+    ];
+    // Headless sw engines and muted playback discard audio; an unmuted GL
+    // engine uses mpv's default audio output so mute=false is audible.
+    if mute || !gl {
+        options.push(("ao", "null"));
+    }
+    options
+}
+
+fn load_clip(mpv: *mut mpv_sys::mpv_handle, clip_path: &Path, flag: &CStr) -> bool {
     let Some(path) = path_to_cstring(clip_path) else {
         log_warn(&format!(
             "skipping {}: path contains NUL",
@@ -262,7 +256,7 @@ fn load_clip_sw(mpv: *mut mpv_sys::mpv_handle, clip_path: &Path, flag: &CStr) ->
     }
 }
 
-fn get_int64_sw(mpv: *mut mpv_sys::mpv_handle, name: &CStr) -> Option<i64> {
+fn get_int64(mpv: *mut mpv_sys::mpv_handle, name: &CStr) -> Option<i64> {
     let mut value = 0i64;
     let rc = unsafe {
         mpv_sys::mpv_get_property(
@@ -275,56 +269,39 @@ fn get_int64_sw(mpv: *mut mpv_sys::mpv_handle, name: &CStr) -> Option<i64> {
     (rc >= 0).then_some(value)
 }
 
-fn wait_for_video_dimensions_sw(
+fn wait_for_video_dimensions(
     mpv: *mut mpv_sys::mpv_handle,
     timeout: Duration,
-) -> Option<(i32, i32)> {
+) -> Option<Dimensions> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let (Some(w), Some(h)) = (
-            get_int64_sw(mpv, c"video-params/w"),
-            get_int64_sw(mpv, c"video-params/h"),
+            get_int64(mpv, c"video-params/w"),
+            get_int64(mpv, c"video-params/h"),
         ) && w > 0
             && h > 0
         {
-            return Some((w as i32, h as i32));
+            return Some(Dimensions {
+                width: w as i32,
+                height: h as i32,
+            });
         }
         thread::sleep(Duration::from_millis(1));
     }
     None
 }
 
-fn load_clip(mpv: &Mpv, clip_path: &Path, flag: &str) -> bool {
-    let Some(path) = clip_path.to_str() else {
-        log_warn(&format!(
-            "skipping {}: path is not valid UTF-8",
-            clip_path.display()
-        ));
-        return false;
-    };
-    match mpv.command("loadfile", &[path, flag]) {
-        Ok(()) => true,
-        Err(err) => {
-            log_warn(&format!("failed to load {}: {err}", clip_path.display()));
-            false
-        }
-    }
-}
-
-fn wait_for_video_dimensions(mpv: &Mpv, timeout: Duration) -> Option<(i32, i32)> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let (Ok(w), Ok(h)) = (
-            mpv.get_property::<i64>("video-params/w"),
-            mpv.get_property::<i64>("video-params/h"),
-        ) && w > 0
-            && h > 0
-        {
-            return Some((w as i32, h as i32));
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    None
+fn playlist_sequence<'a>(playable: &'a [&'a PathBuf]) -> Vec<&'a PathBuf> {
+    // Merged repeated entries avoid the seek (and held last frame) that
+    // --loop-playlist=inf introduces at every cycle boundary. A single clip
+    // reduces to MERGED_REPEATS copies; multiple clips repeat the sorted
+    // sequence so every transition, including the last clip back to the
+    // first, stays seamless.
+    let cycles = (MERGED_REPEATS / playable.len()).max(1);
+    let total_entries = cycles * playable.len();
+    (0..total_entries)
+        .map(|index| playable[index % playable.len()])
+        .collect()
 }
 
 fn probe_clips(clips: &[PathBuf]) -> Vec<&PathBuf> {
@@ -344,10 +321,10 @@ fn probe_clips(clips: &[PathBuf]) -> Vec<&PathBuf> {
 
     let mut playable = Vec::new();
     for clip in clips {
-        if !load_clip(&mpv, clip, "replace") {
+        if !load_clip(mpv.ctx.as_ptr(), clip, c"replace") {
             continue;
         }
-        if wait_for_video_dimensions(&mpv, PROBE_TIMEOUT).is_some() {
+        if wait_for_video_dimensions(mpv.ctx.as_ptr(), PROBE_TIMEOUT).is_some() {
             playable.push(clip);
         } else {
             log_warn(&format!(
@@ -359,204 +336,10 @@ fn probe_clips(clips: &[PathBuf]) -> Vec<&PathBuf> {
     playable
 }
 
-fn destroy_sw(mpv: *mut mpv_sys::mpv_handle, render: *mut mpv_sys::mpv_render_context) {
-    unsafe {
-        if !render.is_null() {
-            mpv_sys::mpv_render_context_free(render);
-        }
-        if !mpv.is_null() {
-            mpv_sys::mpv_terminate_destroy(mpv);
-        }
-    }
-}
-
-fn create_sw_engine(playable: &[&PathBuf], mute: bool) -> Option<(Backend, i32, i32)> {
-    let mpv = unsafe { mpv_sys::mpv_create() };
-    if mpv.is_null() {
-        log_warn("mpv_create failed");
-        return None;
-    }
-
-    let mute_value = if mute { c"yes" } else { c"no" };
-    let options: Vec<(&CStr, &CStr)> = vec![
-        (c"config", c"no"),
-        (c"vo", c"libmpv"),
-        (c"loop-file", c"no"),
-        (c"merge-files", c"yes"),
-        (c"loop-playlist", c"inf"),
-        (c"mute", mute_value),
-        (c"panscan", c"1.0"),
-        (c"hwdec", c"auto-safe"),
-        (c"msg-level", c"all=warn"),
-        (c"ao", c"null"),
-    ];
-    for (name, value) in options {
-        if unsafe { mpv_sys::mpv_set_property_string(mpv, name.as_ptr(), value.as_ptr()) } < 0 {
-            log_warn(&format!("failed to set {}", name.to_string_lossy()));
-            destroy_sw(mpv, ptr::null_mut());
-            return None;
-        }
-    }
-
-    // The render context must exist before mpv_initialize so libmpv does not
-    // fall back to opening its own window.
-    let mut render: *mut mpv_sys::mpv_render_context = ptr::null_mut();
-    let api_type = c"sw";
-    let mut params = [
-        mpv_sys::mpv_render_param {
-            type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
-            data: api_type.as_ptr() as *mut c_void,
-        },
-        mpv_sys::mpv_render_param {
-            type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
-            data: ptr::null_mut(),
-        },
-    ];
-    if unsafe { mpv_sys::mpv_render_context_create(&mut render, mpv, params.as_mut_ptr()) } < 0 {
-        log_warn("mpv_render_context_create (sw) failed");
-        destroy_sw(mpv, render);
-        return None;
-    }
-    if unsafe { mpv_sys::mpv_initialize(mpv) } < 0 {
-        log_warn("mpv_initialize failed");
-        destroy_sw(mpv, render);
-        return None;
-    }
-
-    // Merged repeated entries avoid the seek (and held last frame) that
-    // --loop-playlist=inf introduces at every cycle boundary. A single clip
-    // reduces to MERGED_REPEATS copies; multiple clips repeat the sorted
-    // sequence so every transition, including the last clip back to the
-    // first, stays gapless.
-    let cycles = (MERGED_REPEATS / playable.len()).max(1);
-    let total_entries = cycles * playable.len();
-
-    if !load_clip_sw(mpv, playable[0], c"replace") {
-        destroy_sw(mpv, render);
-        return None;
-    }
-    for index in 1..total_entries {
-        if !load_clip_sw(mpv, playable[index % playable.len()], c"append") {
-            destroy_sw(mpv, render);
-            return None;
-        }
-    }
-
-    let Some((width, height)) = wait_for_video_dimensions_sw(mpv, Duration::from_secs(3)) else {
-        log_warn("timed out waiting for video dimensions");
-        destroy_sw(mpv, render);
-        return None;
-    };
-    Some((Backend::Sw { mpv, render }, width, height))
-}
-
-fn create_gl_render_context(
-    mpv: &'static Mpv,
-    get_proc_address: GetProcAddressFn,
-    get_proc_address_ctx: *mut c_void,
-    wl_display: *mut c_void,
-) -> Option<RenderContext<'static>> {
-    let init_params = OpenGLInitParams {
-        get_proc_address: resolve_proc_address,
-        ctx: ProcAddressResolver {
-            get_proc_address,
-            ctx: get_proc_address_ctx,
-        },
-    };
-    let mut params = vec![
-        RenderParam::ApiType(RenderParamApiType::OpenGl),
-        RenderParam::InitParams(init_params),
-    ];
-    if !wl_display.is_null() {
-        params.push(RenderParam::WaylandDisplay(wl_display as *const c_void));
-    }
-    match mpv.create_render_context(params) {
-        Ok(render) => Some(render),
-        Err(err) => {
-            log_warn(&format!("mpv_render_context_create failed: {err}"));
-            None
-        }
-    }
-}
-
-fn create_gl_engine(
-    playable: &[&PathBuf],
-    mute: bool,
-    get_proc_address: GetProcAddressFn,
-    get_proc_address_ctx: *mut c_void,
-    wl_display: *mut c_void,
-) -> Option<(Backend, i32, i32)> {
-    let mute_value = if mute { "yes" } else { "no" };
-    let mut options: Vec<(&str, &str)> = vec![
-        ("config", "no"),
-        ("vo", "libmpv"),
-        ("loop-file", "no"),
-        ("merge-files", "yes"),
-        ("loop-playlist", "inf"),
-        ("mute", mute_value),
-        ("panscan", "1.0"),
-        ("hwdec", "auto-safe"),
-        ("msg-level", "all=warn"),
-    ];
-    // Muted playback discards audio; an unmuted GL engine uses mpv's default
-    // audio output so mute=false is audible.
-    if mute {
-        options.push(("ao", "null"));
-    }
-    let mpv = match Mpv::with_initializer(|init| {
-        for (name, value) in &options {
-            init.set_option(name, *value)?;
-        }
-        Ok(())
-    }) {
-        Ok(mpv) => mpv,
-        Err(err) => {
-            log_warn(&format!("mpv initialization failed: {err}"));
-            return None;
-        }
-    };
-    let mpv = MpvOwner::new(mpv);
-
-    let render = create_gl_render_context(
-        mpv.get(),
-        get_proc_address,
-        get_proc_address_ctx,
-        wl_display,
-    )?;
-
-    let cycles = (MERGED_REPEATS / playable.len()).max(1);
-    let total_entries = cycles * playable.len();
-
-    if !load_clip(mpv.get(), playable[0], "replace") {
-        return None;
-    }
-    for index in 1..total_entries {
-        if !load_clip(mpv.get(), playable[index % playable.len()], "append") {
-            return None;
-        }
-    }
-
-    let Some((width, height)) = wait_for_video_dimensions(mpv.get(), Duration::from_secs(3)) else {
-        log_warn("timed out waiting for video dimensions");
-        return None;
-    };
-    Some((Backend::Gl { render, mpv }, width, height))
-}
-
-fn destroy_engine(engine: *mut Engine) {
-    if engine.is_null() {
-        return;
-    }
-    unsafe { drop(Box::from_raw(engine)) };
-}
-
 unsafe fn create_engine(
     clips: &[PathBuf],
     mute: bool,
-    gl: bool,
-    get_proc_address: Option<GetProcAddressFn>,
-    get_proc_address_ctx: *mut c_void,
-    wl_display: *mut c_void,
+    gl_context: Option<GlContext>,
 ) -> *mut c_void {
     let playable = probe_clips(clips);
     if playable.is_empty() {
@@ -564,33 +347,88 @@ unsafe fn create_engine(
         return ptr::null_mut();
     }
 
-    let (backend, width, height) = if gl {
-        let Some(get_proc_address) = get_proc_address else {
-            log_warn("GL engine requires a proc address resolver");
-            return ptr::null_mut();
-        };
-        match create_gl_engine(
-            &playable,
-            mute,
-            get_proc_address,
-            get_proc_address_ctx,
-            wl_display,
-        ) {
-            Some(created) => created,
-            None => return ptr::null_mut(),
-        }
-    } else {
-        match create_sw_engine(&playable, mute) {
-            Some(created) => created,
-            None => return ptr::null_mut(),
-        }
+    let gl = gl_context.is_some();
+    let mpv = unsafe { mpv_sys::mpv_create() };
+    if mpv.is_null() {
+        log_warn("mpv_create failed");
+        return ptr::null_mut();
+    }
+    let mut engine = Engine {
+        mpv,
+        render: ptr::null_mut(),
+        gl,
+        dimensions: Dimensions {
+            width: 0,
+            height: 0,
+        },
     };
 
-    Box::into_raw(Box::new(Engine {
-        backend,
-        width,
-        height,
-    })) as *mut c_void
+    for (name, value) in engine_options(mute, gl) {
+        if !set_option_string(engine.mpv, name, value) {
+            log_warn(&format!("failed to set {name}"));
+            return ptr::null_mut();
+        }
+    }
+
+    // The render context must exist before mpv_initialize so libmpv does not
+    // fall back to opening its own window.
+    let api_type = if gl { c"opengl" } else { c"sw" };
+    let init_params = mpv_sys::mpv_opengl_init_params {
+        get_proc_address: gl_context.as_ref().map(|ctx| ctx.get_proc_address),
+        get_proc_address_ctx: gl_context
+            .as_ref()
+            .map_or(ptr::null_mut(), |ctx| ctx.get_proc_address_ctx),
+    };
+    let mut params = vec![mpv_sys::mpv_render_param {
+        type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
+        data: api_type.as_ptr() as *mut c_void,
+    }];
+    if let Some(gl_context) = &gl_context {
+        params.push(mpv_sys::mpv_render_param {
+            type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+            data: (&init_params as *const mpv_sys::mpv_opengl_init_params) as *mut c_void,
+        });
+        if !gl_context.wl_display.is_null() {
+            params.push(mpv_sys::mpv_render_param {
+                type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_WL_DISPLAY,
+                data: gl_context.wl_display,
+            });
+        }
+    }
+    params.push(mpv_sys::mpv_render_param {
+        type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+        data: ptr::null_mut(),
+    });
+    let mut render: *mut mpv_sys::mpv_render_context = ptr::null_mut();
+    if unsafe { mpv_sys::mpv_render_context_create(&mut render, engine.mpv, params.as_mut_ptr()) }
+        < 0
+    {
+        log_warn("mpv_render_context_create failed");
+        return ptr::null_mut();
+    }
+    engine.render = render;
+
+    if unsafe { mpv_sys::mpv_initialize(engine.mpv) } < 0 {
+        log_warn("mpv_initialize failed");
+        return ptr::null_mut();
+    }
+
+    let sequence = playlist_sequence(&playable);
+    if !load_clip(engine.mpv, sequence[0], c"replace") {
+        return ptr::null_mut();
+    }
+    for clip in &sequence[1..] {
+        if !load_clip(engine.mpv, clip, c"append") {
+            return ptr::null_mut();
+        }
+    }
+
+    let Some(dimensions) = wait_for_video_dimensions(engine.mpv, Duration::from_secs(3)) else {
+        log_warn("timed out waiting for video dimensions");
+        return ptr::null_mut();
+    };
+    engine.dimensions = dimensions;
+    Box::into_raw(Box::new(engine)) as *mut c_void
 }
 
 /// # Safety
@@ -605,7 +443,7 @@ pub unsafe extern "C" fn we_engine_create(clip_path: *const c_char) -> *mut c_vo
         return ptr::null_mut();
     }
     let clip = PathBuf::from(OsStr::from_bytes(clip_path.to_bytes()));
-    unsafe { create_engine(&[clip], true, false, None, ptr::null_mut(), ptr::null_mut()) }
+    unsafe { create_engine(&[clip], true, None) }
 }
 
 /// # Safety
@@ -619,9 +457,12 @@ pub unsafe extern "C" fn we_engine_create_gl(
     get_proc_address_ctx: *mut c_void,
     wl_display: *mut c_void,
 ) -> *mut c_void {
-    if clip_path.is_null() || get_proc_address.is_none() {
+    if clip_path.is_null() {
         return ptr::null_mut();
     }
+    let Some(get_proc_address) = get_proc_address else {
+        return ptr::null_mut();
+    };
     let clip_path = unsafe { CStr::from_ptr(clip_path) };
     if clip_path.to_bytes().is_empty() {
         return ptr::null_mut();
@@ -631,10 +472,11 @@ pub unsafe extern "C" fn we_engine_create_gl(
         create_engine(
             &[clip],
             true,
-            true,
-            get_proc_address,
-            get_proc_address_ctx,
-            wl_display,
+            Some(GlContext {
+                get_proc_address,
+                get_proc_address_ctx,
+                wl_display,
+            }),
         )
     }
 }
@@ -645,7 +487,7 @@ pub unsafe extern "C" fn we_engine_create_gl(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn we_engine_create_from_config(config_path: *const c_char) -> *mut c_void {
     let (clips, mute) = spec_from_config(config_path);
-    unsafe { create_engine(&clips, mute, false, None, ptr::null_mut(), ptr::null_mut()) }
+    unsafe { create_engine(&clips, mute, None) }
 }
 
 /// # Safety
@@ -660,18 +502,19 @@ pub unsafe extern "C" fn we_engine_create_from_config_gl(
     get_proc_address_ctx: *mut c_void,
     wl_display: *mut c_void,
 ) -> *mut c_void {
-    if get_proc_address.is_none() {
+    let Some(get_proc_address) = get_proc_address else {
         return ptr::null_mut();
-    }
+    };
     let (clips, mute) = spec_from_config(config_path);
     unsafe {
         create_engine(
             &clips,
             mute,
-            true,
-            get_proc_address,
-            get_proc_address_ctx,
-            wl_display,
+            Some(GlContext {
+                get_proc_address,
+                get_proc_address_ctx,
+                wl_display,
+            }),
         )
     }
 }
@@ -684,8 +527,7 @@ pub unsafe extern "C" fn we_engine_resize(engine: *mut c_void, width: i32, heigh
         return -1;
     }
     let engine = unsafe { &mut *(engine as *mut Engine) };
-    engine.width = width;
-    engine.height = height;
+    engine.dimensions = Dimensions { width, height };
     0
 }
 
@@ -703,26 +545,25 @@ pub unsafe extern "C" fn we_engine_render(
         return -1;
     }
     let engine = unsafe { &mut *(engine as *mut Engine) };
-    let Backend::Sw { render, .. } = &engine.backend else {
+    if engine.gl {
         return -1;
-    };
-    let render_ctx = *render;
-    let required = (engine.width as usize) * (engine.height as usize) * 4;
+    }
+    let required = (engine.dimensions.width as usize) * (engine.dimensions.height as usize) * 4;
     if required == 0 || buffer_len < required {
         return -1;
     }
 
     unsafe {
-        if mpv_sys::mpv_render_context_update(render_ctx)
+        if mpv_sys::mpv_render_context_update(engine.render)
             & (mpv_sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64)
             == 0
         {
             return 1;
         }
 
-        let size = [engine.width, engine.height];
+        let size = [engine.dimensions.width, engine.dimensions.height];
         let format = c"rgb0";
-        let stride = (engine.width as usize) * 4;
+        let stride = (engine.dimensions.width as usize) * 4;
         let mut params = [
             mpv_sys::mpv_render_param {
                 type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_SW_SIZE,
@@ -745,7 +586,7 @@ pub unsafe extern "C" fn we_engine_render(
                 data: ptr::null_mut(),
             },
         ];
-        if mpv_sys::mpv_render_context_render(render_ctx, params.as_mut_ptr()) < 0 {
+        if mpv_sys::mpv_render_context_render(engine.render, params.as_mut_ptr()) < 0 {
             return -1;
         }
     }
@@ -763,25 +604,41 @@ pub unsafe extern "C" fn we_engine_render_gl(
     width: i32,
     height: i32,
 ) -> i32 {
-    let _ = internal_format;
     if engine.is_null() || width <= 0 || height <= 0 {
         return -1;
     }
     let engine = unsafe { &mut *(engine as *mut Engine) };
-    let Backend::Gl { render, .. } = &engine.backend else {
+    if !engine.gl {
         return -1;
-    };
-
-    match render.update() {
-        Ok(flags) if flags & mpv_render_update::Frame == 0 => return 1,
-        Ok(_) => {}
-        Err(_) => return -1,
     }
-    if render
-        .render::<ProcAddressResolver>(fbo, width, height, false)
-        .is_err()
-    {
-        return -1;
+
+    unsafe {
+        if mpv_sys::mpv_render_context_update(engine.render)
+            & (mpv_sys::mpv_render_update_flag_MPV_RENDER_UPDATE_FRAME as u64)
+            == 0
+        {
+            return 1;
+        }
+
+        let target = mpv_sys::mpv_opengl_fbo {
+            fbo,
+            w: width,
+            h: height,
+            internal_format,
+        };
+        let mut params = [
+            mpv_sys::mpv_render_param {
+                type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO,
+                data: (&target as *const mpv_sys::mpv_opengl_fbo) as *mut c_void,
+            },
+            mpv_sys::mpv_render_param {
+                type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+        if mpv_sys::mpv_render_context_render(engine.render, params.as_mut_ptr()) < 0 {
+            return -1;
+        }
     }
     0
 }
@@ -794,20 +651,14 @@ pub unsafe extern "C" fn we_engine_is_muted(engine: *mut c_void) -> i32 {
         return 1;
     }
     let engine = unsafe { &*(engine as *const Engine) };
-    match &engine.backend {
-        Backend::Sw { mpv, .. } => {
-            let value = unsafe { mpv_sys::mpv_get_property_string(*mpv, c"mute".as_ptr()) };
-            if value.is_null() {
-                return 1;
-            }
-            let muted = unsafe { CStr::from_ptr(value).to_bytes() == b"yes" };
-            unsafe { mpv_sys::mpv_free(value as *mut c_void) };
-            i32::from(muted)
+    unsafe {
+        let value = mpv_sys::mpv_get_property_string(engine.mpv, c"mute".as_ptr());
+        if value.is_null() {
+            return 1;
         }
-        Backend::Gl { mpv, .. } => match mpv.get().get_property::<bool>("mute") {
-            Ok(muted) => i32::from(muted),
-            Err(_) => 1,
-        },
+        let muted = CStr::from_ptr(value).to_bytes() == b"yes";
+        mpv_sys::mpv_free(value as *mut c_void);
+        i32::from(muted)
     }
 }
 
@@ -815,5 +666,7 @@ pub unsafe extern "C" fn we_engine_is_muted(engine: *mut c_void) -> i32 {
 /// `engine` must be a live handle returned by `we_engine_create` or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn we_engine_destroy(engine: *mut c_void) {
-    destroy_engine(engine as *mut Engine);
+    if !engine.is_null() {
+        unsafe { drop(Box::from_raw(engine as *mut Engine)) };
+    }
 }
