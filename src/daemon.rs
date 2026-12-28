@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use calloop::EventLoop;
@@ -27,9 +28,10 @@ use wayland_client::protocol::{wl_output, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_egl::WlEglSurface;
 
+use wallpaper_engine_ai::ui::{EngineStatus, UiSession};
 use wallpaper_engine_ai::{
-    default_config_path, we_engine_create_from_config_gl, we_engine_destroy, we_engine_is_playing,
-    we_engine_render_gl, we_engine_resize,
+    default_config_path, engine_status, engine_status_from_config, we_engine_create_from_config_gl,
+    we_engine_destroy, we_engine_is_playing, we_engine_render_gl, we_engine_resize,
 };
 
 const SURFACE_NAMESPACE: &str = "wallpaper-engine";
@@ -152,6 +154,9 @@ struct Daemon {
     wl_display: *mut c_void,
     config_path: Option<PathBuf>,
     surfaces: Vec<BackgroundSurface>,
+    status: Arc<Mutex<EngineStatus>>,
+    status_ready: bool,
+    status_config_mtime: Option<SystemTime>,
     last_poll: Instant,
     last_render: Instant,
     running: bool,
@@ -238,6 +243,22 @@ pub fn run() -> Result<(), String> {
         None => ptr::null(),
     });
 
+    let status = Arc::new(Mutex::new(EngineStatus::default()));
+    let _settings_ui = match default_config_path() {
+        Some(config_path) => {
+            let session = UiSession::start(config_path, Arc::clone(&status))?;
+            log_warn(&format!(
+                "Engine Settings UI listening on 127.0.0.1:{}",
+                session.port()
+            ));
+            Some(session)
+        }
+        None => {
+            log_warn("HOME is not set; not starting the Engine Settings UI");
+            None
+        }
+    };
+
     let mut daemon = Daemon {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -249,6 +270,9 @@ pub fn run() -> Result<(), String> {
         wl_display,
         config_path: default_config_path(),
         surfaces: Vec::new(),
+        status,
+        status_ready: false,
+        status_config_mtime: None,
         last_poll: Instant::now(),
         last_render: Instant::now(),
         running: true,
@@ -359,6 +383,7 @@ impl Daemon {
             for index in 0..self.surfaces.len() {
                 self.poll_surface(index);
             }
+            self.refresh_status();
         }
         if now.duration_since(self.last_render) >= self.render_interval() {
             self.last_render = now;
@@ -376,6 +401,38 @@ impl Daemon {
             .map(|surface| surface.refresh_interval)
             .min()
             .unwrap_or(DEFAULT_REFRESH_INTERVAL)
+    }
+
+    /// Updates the **Engine Status** shown in the **Engine Settings UI**.
+    fn refresh_status(&mut self) {
+        let engine = self
+            .surfaces
+            .iter()
+            .filter_map(|surface| surface.renderer.as_ref())
+            .map(|renderer| renderer.engine)
+            .find(|engine| !engine.is_null());
+        if let Some(engine) = engine {
+            // SAFETY: the engine lives in a Renderer owned by the daemon and is
+            // only read from the daemon thread.
+            let status = unsafe { engine_status(engine) };
+            if let Ok(mut shared) = self.status.lock() {
+                *shared = status;
+            }
+            return;
+        }
+        let mtime = self.config_path.as_deref().and_then(config_mtime);
+        if self.status_ready && self.status_config_mtime == mtime {
+            return;
+        }
+        self.status_ready = true;
+        self.status_config_mtime = mtime;
+        let status = match self.config_path.as_deref() {
+            Some(path) => engine_status_from_config(path),
+            None => EngineStatus::default(),
+        };
+        if let Ok(mut shared) = self.status.lock() {
+            *shared = status;
+        }
     }
 
     fn poll_surface(&mut self, index: usize) {
