@@ -2,25 +2,27 @@ use std::process::ExitCode;
 
 mod daemon;
 
-const USAGE: &str = "usage: wallpaper-engine daemon";
+const USAGE: &str = "usage: wallpaper-engine <daemon|ui>";
 
 fn main() -> ExitCode {
     let command = std::env::args().nth(1);
-    match command.as_deref() {
-        Some("daemon") => match daemon::run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("wallpaper-engine: {err}");
-                ExitCode::FAILURE
-            }
-        },
+    let result = match command.as_deref() {
+        Some("daemon") => daemon::run(),
+        Some("ui") => wallpaper_engine_ai::ui::open_engine_settings_ui(),
         Some("-h" | "--help") => {
             println!("{USAGE}");
-            ExitCode::SUCCESS
+            return ExitCode::SUCCESS;
         }
         _ => {
             eprintln!("{USAGE}");
-            ExitCode::from(2)
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("wallpaper-engine: {err}");
+            ExitCode::FAILURE
         }
     }
 }

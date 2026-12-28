@@ -6,9 +6,19 @@
 
 **Status:** ready-for-agent
 
-- [ ] `wallpaper-engine daemon` and `wallpaper-engine ui` subcommands exist.
-- [ ] The server binds `127.0.0.1:8765` (or `WALLPAPER_ENGINE_PORT`) and requires the per-session token on API requests.
-- [ ] `GET /` serves the embedded UI; `GET /api/status` returns **Engine Status**; `GET /api/config` returns the **Engine Configuration**; `POST /api/config` writes it atomically; `GET /api/fs?path=...` lists directories only.
-- [ ] The UI provides the **Clip Folder** picker, **Mute** toggle, **Fit Mode** dropdown (`cover`), and **Engine Status** (playable clip count, skipped files, current **Wallpaper Clip**).
-- [ ] `wallpaper-engine ui` opens the browser at the tokenized URL.
-- [ ] HTTP tests on an ephemeral port cover token enforcement, config read/write, directory listing, and status JSON.
+- [x] `wallpaper-engine daemon` and `wallpaper-engine ui` subcommands exist.
+- [x] The server binds `127.0.0.1:8765` (or `WALLPAPER_ENGINE_PORT`) and requires the per-session token on API requests.
+- [x] `GET /` serves the embedded UI; `GET /api/status` returns **Engine Status**; `GET /api/config` returns the **Engine Configuration**; `POST /api/config` writes it atomically; `GET /api/fs?path=...` lists directories only.
+- [x] The UI provides the **Clip Folder** picker, **Mute** toggle, **Fit Mode** dropdown (`cover`), and **Engine Status** (playable clip count, skipped files, current **Wallpaper Clip**).
+- [x] `wallpaper-engine ui` opens the browser at the tokenized URL.
+- [x] HTTP tests on an ephemeral port cover token enforcement, config read/write, directory listing, and status JSON.
+
+## Comments
+
+- Added `src/ui.rs`: the embedded **Engine Settings UI** plus the tokenized JSON API (`GET /`, `GET /api/status`, `GET /api/config`, `POST /api/config`, `GET /api/fs?path=...`). API requests require a 16-byte per-session token from `getrandom`; config writes go to a same-directory temporary file renamed over the destination. The directory browser endpoint lists directories only; invalid `fit_mode` writes are rejected with 400.
+- `src/daemon.rs` starts `UiSession` on `127.0.0.1:8765` (or `WALLPAPER_ENGINE_PORT`), writes the port and token to `~/.config/wallpaper_engine/session` (mode 0600) for `wallpaper-engine ui`, and refreshes the shared **Engine Status** every poll tick. `src/main.rs` adds the `ui` subcommand, which reads that session and opens `http://127.0.0.1:<port>/?token=<token>` with `xdg-open`. The session file is removed on clean daemon shutdown.
+- `src/lib.rs` adds `EngineConfiguration` read/write and live **Engine Status** tracking (playable clip count, skipped files from scan/probe, and the current **Wallpaper Clip** via mpv's `path` property).
+- `Cargo.toml` and `Cargo.lock` add `tiny_http`, `serde`, `serde_json`, and `getrandom` per ADR-0007.
+- `tests/settings_ui.rs` spawns the server on an ephemeral port and covers token enforcement, embedded UI markers, config read/write round-trip and temporary-file cleanup, directory-only `/api/fs` listing, and status JSON.
+- Verified with `scripts/check.sh`: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (20 tests: 9 playlist, 6 seamless_loop, 5 settings_ui), and the glossary check pass.
+- Unverified manual items: live daemon rendering with the **Engine Settings UI** open in a browser on a layer-shell compositor, and `wallpaper-engine ui` actually launching a browser via `xdg-open` in a desktop session.
