@@ -307,7 +307,7 @@ fit_mode=cover
 }
 
 #[test]
-fn api_clips_lists_playable_clips_and_media_supports_ranges() {
+fn api_clips_lists_playable_clips_and_clip_stream_supports_ranges() {
     let (dir, config) = temp_config("media", "");
     let clip = dir.join("clip.mp4");
     fs::write(&clip, b"0123456789abcdef").unwrap();
@@ -362,6 +362,26 @@ fn api_clips_lists_playable_clips_and_media_supports_ranges() {
             .contains("content-range: bytes 2-5/16")
     );
     assert!(text.ends_with("2345"), "expected ranged bytes, got: {text}");
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let raw_request = format!(
+        "GET /api/clips/0/media?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nRange: bytes=99-\r\n\r\n"
+    );
+    stream.write_all(raw_request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(
+        text.starts_with("HTTP/1.1 416"),
+        "expected 416, got: {text}"
+    );
+    let lower = text.to_ascii_lowercase();
+    assert!(lower.contains("content-range: bytes */16"));
+    assert!(lower.contains("content-type: video/mp4"));
+    assert!(lower.contains("cache-control: no-store"));
 
     assert_eq!(
         request(

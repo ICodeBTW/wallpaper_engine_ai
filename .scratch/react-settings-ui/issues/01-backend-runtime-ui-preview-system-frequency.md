@@ -6,15 +6,18 @@
 
 **Status:** ready-for-agent
 
-- [ ] `UiState` carries **Engine Status**, playable **Wallpaper Clip** metadata, and measured render FPS shared between daemon and UI server.
-- [ ] Engine **Engine Configuration** gains `change_frequency` whole seconds (default 3600, serde default, write validates >= 1, read defaults invalid values with warning).
-- [ ] Engine probes and stores playable clip durations and schedules per-clip **Change Frequency** slots with seamless merged repeats, single-clip no-reload, wrap-around, and mid-clip cut at deadline.
-- [ ] `Engine Status.current_clip` reports the active slot's **Wallpaper Clip** path rather than a merged `edl://` timeline.
-- [ ] Live config reload keeps current clip on frequency-only change and restarts on playlist change.
-- [ ] UI server resolves `WALLPAPER_ENGINE_UI_DIR` or `$HOME/.local/share/wallpaper_engine/ui`; missing `index.html` serves the embedded fallback with build-failure banner and `503`; startup warns; missing assets `404`.
-- [ ] Static files served for `GET`/`HEAD` without token, traversal rejected, MIME types, `no-store` index, immutable hashed assets.
-- [ ] Token-gated `GET /api/clips`, `GET /api/clips/{index}/media` with Range `200`/`206`/`416` restricted to probed playlist indices, and `GET /api/system` with host/session/drawback/performance.
-- [ ] Rust tests updated/added for fallback/static serving, config `change_frequency`, clips/media ranges, system info, and **Change Frequency** slot cycling; existing tests pass.
-- [ ] `docs/adr/0008-*`, `0009-*`, `0010-*`, `GLOSSARY.md` match the implementation.
+- [x] `UiState` carries **Engine Status**, playable **Wallpaper Clip** metadata, and measured render FPS shared between daemon and UI server.
+- [x] Engine **Engine Configuration** gains `change_frequency` whole seconds (default 3600, serde default, write validates >= 1, read defaults invalid values with warning).
+- [x] Engine probes and stores playable clip durations and schedules per-clip **Change Frequency** slots with seamless merged repeats, single-clip no-reload, wrap-around, and mid-clip cut at deadline.
+- [x] `Engine Status.current_clip` reports the active slot's **Wallpaper Clip** path rather than a merged `edl://` timeline.
+- [x] Live config reload keeps current clip on frequency-only change and restarts on playlist change.
+- [x] UI server resolves `WALLPAPER_ENGINE_UI_DIR` or `$HOME/.local/share/wallpaper_engine/ui`; missing `index.html` serves the embedded fallback with build-failure banner and `503`; startup warns; missing assets `404`.
+- [x] Static files served for `GET`/`HEAD` without token, traversal rejected, MIME types, `no-store` index, immutable hashed assets.
+- [x] Token-gated `GET /api/clips`, `GET /api/clips/{index}/media` with Range `200`/`206`/`416` restricted to probed playlist indices, and `GET /api/system` with host/session/drawback/performance.
+- [x] Rust tests updated/added for fallback/static serving, config `change_frequency`, clips/media ranges, system info, and **Change Frequency** slot cycling; existing tests pass.
+- [x] `docs/adr/0008-*`, `0009-*`, `0010-*`, `GLOSSARY.md` match the implementation.
 
 ## Comments
+- Implemented backend within `src/lib.rs`, `src/daemon.rs`, `src/ui/*`, and tests; `docs/adr/0008`-`0010` and `GLOSSARY.md` updated.
+- Code review findings fixed: shared HTTP helpers, unified Plasma/compositor classification, `PlayableClip` struct, renamed clip display name helper, removed middle-man status wrapper, added `416` media headers + test, added long-clip deadline test, frequency-only reload coverage reload (`loadlist` merged m3u so runtime slot switches stay seamless), and frequency-only reload test. `cargo test` (playlist 13, seamless_loop 6, settings_ui 9) and clippy pass.
+- Verified with `cargo test` after fixes.

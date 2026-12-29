@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wallpaper_engine_ai::{
-    engine_status, engine_status_from_config, we_engine_create_from_config, we_engine_destroy,
+    engine_snapshot_from_config, engine_status, we_engine_create_from_config, we_engine_destroy,
     we_engine_is_muted, we_engine_is_playing, we_engine_render, we_engine_resize,
 };
 
@@ -32,6 +32,11 @@ fn fixtures() -> &'static Fixtures {
         });
         let b = make_ramp(&root.join("b.mp4"), |_| [240, 16, 16]);
         let c = make_ramp(&root.join("c.mp4"), |_| [16, 16, 240]);
+
+        let long = root.join("long");
+        fs::create_dir_all(&long).unwrap();
+        make_long_clip(&long.join("a-long.mp4"));
+        fs::copy(&c, long.join("b-blue.mp4")).unwrap();
 
         let sorted = root.join("sorted");
         fs::create_dir_all(&sorted).unwrap();
@@ -106,6 +111,33 @@ fn make_ramp(path: &Path, color: impl Fn(u8) -> [u8; 3]) -> PathBuf {
     }
     drop(stdin);
     assert!(child.wait().unwrap().success());
+    path.to_path_buf()
+}
+
+fn make_long_clip(path: &Path) -> PathBuf {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=64x36:r=30",
+            "-t",
+            "2",
+            "-c:v",
+            "libx264",
+            "-qp",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-an",
+        ])
+        .arg(path)
+        .status()
+        .expect("ffmpeg is required to generate test fixtures");
+    assert!(status.success());
     path.to_path_buf()
 }
 
@@ -199,7 +231,7 @@ fn left_edge_brightness(buffer: &[u8]) -> u32 {
 }
 
 #[test]
-fn sorted_playlist_cycles_gaplessly_and_skips_bad_files() {
+fn sorted_playlist_loops_seamlessly_and_skips_bad_files() {
     let _guard = ENGINE_LOCK.lock().unwrap();
     let config = write_config(
         "sorted.conf",
@@ -456,7 +488,7 @@ fn fit_mode_accepts_cover_and_defaults_to_cover_for_missing_or_unknown_values() 
 fn engine_status_ignores_subdirectories_and_reports_unsupported_files() {
     let _guard = ENGINE_LOCK.lock().unwrap();
     let config = write_config("status-folder.conf", &clip_dir_line("status"));
-    let status = engine_status_from_config(&config);
+    let (status, _) = engine_snapshot_from_config(&config);
     assert_eq!(status.playable_clip_count, 1);
     assert_eq!(status.skipped_files, vec!["notes.txt".to_string()]);
 }
@@ -598,5 +630,120 @@ fn live_reload_applies_config_changes_without_restart() {
     assert!(
         resumed,
         "live reload should resume playback from a playable Clip Folder"
+    );
+}
+
+#[test]
+fn wallpaper_clip_longer_than_change_frequency_switches_at_the_deadline() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config(
+        "long.conf",
+        &format!("{}change_frequency=1\n", clip_dir_line("long")),
+    );
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null(), "long-clip folder should initialize");
+
+    let mut runs: Vec<(&str, usize)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runs.len() < 3 && Instant::now() < deadline {
+        let frame = render_next_frame(engine);
+        assert!(
+            brightness(&frame) >= 10,
+            "blank frame in Wallpaper Playlist"
+        );
+        let kind = classify(&frame);
+        if let Some((last, count)) = runs.last_mut()
+            && *last == kind
+        {
+            *count += 1;
+        } else {
+            runs.push((kind, 1));
+        }
+    }
+    unsafe { we_engine_destroy(engine) };
+
+    assert!(
+        runs.len() >= 2,
+        "expected the next clip to start, got {runs:?}"
+    );
+    assert_eq!(
+        runs[0].0, "red",
+        "first clip should be the 2 second red clip"
+    );
+    assert_eq!(
+        runs[1].0, "blue",
+        "second clip should follow at the deadline"
+    );
+    assert!(
+        runs[0].1 < 45,
+        "the 2 second clip was not cut at the 1 second Change Frequency deadline: {runs:?}"
+    );
+}
+
+#[test]
+fn frequency_only_reload_extends_the_current_slot_without_switching() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config(
+        "frequency-reload.conf",
+        &format!("{}change_frequency=1\n", clip_dir_line("sorted")),
+    );
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null(), "sorted clip folder should initialize");
+    assert_eq!(classify(&render_next_frame(engine)), "gray");
+
+    thread::sleep(Duration::from_millis(50));
+    fs::write(
+        &config,
+        format!("{}change_frequency=60\n", clip_dir_line("sorted")),
+    )
+    .unwrap();
+    // First render arms the reload; let the restarted clip settle before checking
+    // that the longer slot continues without stalling or a Looping jump.
+    let settle = Instant::now() + Duration::from_millis(2000);
+    while Instant::now() < settle {
+        let _ = render_next_frame(engine);
+    }
+
+    let mut previous: Option<u32> = None;
+    let mut frames = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while frames < 45 && Instant::now() < deadline {
+        let frame = render_next_frame(engine);
+        assert_eq!(
+            classify(&frame),
+            "gray",
+            "should keep the current Wallpaper Clip"
+        );
+        let value = brightness(&frame);
+        if let Some(prev) = previous {
+            if value < prev {
+                assert!(
+                    prev >= 220 && value <= 25,
+                    "visible jump at Loop Boundary after raising Change Frequency: {prev} -> {value}"
+                );
+            } else {
+                assert!(
+                    value > prev,
+                    "stalled or repeated frame after raising Change Frequency: {prev} -> {value}"
+                );
+            }
+        }
+        previous = Some(value);
+        frames += 1;
+    }
+    let status = unsafe { engine_status(engine) };
+    unsafe { we_engine_destroy(engine) };
+
+    assert_eq!(
+        frames, 45,
+        "playback stalled after raising Change Frequency"
+    );
+    assert!(
+        status
+            .current_clip
+            .as_deref()
+            .is_some_and(|path| !path.starts_with("edl://") && path.ends_with("a.mp4")),
+        "frequency-only reload should keep the first Wallpaper Clip, got {:?}",
+        status.current_clip
     );
 }

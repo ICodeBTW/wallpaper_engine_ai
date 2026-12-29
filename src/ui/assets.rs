@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use tiny_http::{Header, Request, Response};
+use tiny_http::{Request, Response};
 
 use super::embedded_ui::EMBEDDED_UI;
+use super::http_support::{content_type, header, percent_decode, respond_plain};
 use crate::{home_dir, log_warn};
 
 /// The installed **Engine Settings UI** build directory.
@@ -51,13 +52,13 @@ pub(super) fn respond_index(request: Request, ui_dir: Option<&Path>) {
 /// Serves one static file from the installed **Engine Settings UI** build.
 pub(super) fn respond_static(request: Request, ui_dir: Option<&Path>, raw_path: &str) {
     let Some(dir) = ui_dir else {
-        respond_not_found(request);
+        respond_plain(request, 404, "not found".to_string());
         return;
     };
-    let decoded = percent_decode_path(raw_path);
+    let decoded = percent_decode(raw_path, false);
     let relative = decoded.trim_start_matches('/');
     if relative.is_empty() {
-        respond_not_found(request);
+        respond_plain(request, 404, "not found".to_string());
         return;
     }
     let mut full = dir.to_path_buf();
@@ -65,19 +66,19 @@ pub(super) fn respond_static(request: Request, ui_dir: Option<&Path>, raw_path: 
         match component {
             Component::Normal(part) => full.push(part),
             _ => {
-                respond_not_found(request);
+                respond_plain(request, 404, "not found".to_string());
                 return;
             }
         }
     }
-    let Ok(body) = fs::read(&full) else {
-        respond_not_found(request);
-        return;
-    };
     if !full.is_file() {
-        respond_not_found(request);
+        respond_plain(request, 404, "not found".to_string());
         return;
     }
+    let Ok(body) = fs::read(&full) else {
+        respond_plain(request, 404, "not found".to_string());
+        return;
+    };
     let cache = if relative.starts_with("assets/") {
         "public, max-age=31536000, immutable"
     } else {
@@ -88,67 +89,4 @@ pub(super) fn respond_static(request: Request, ui_dir: Option<&Path>, raw_path: 
         .with_header(header("Content-Type", content_type(relative)))
         .with_header(header("Cache-Control", cache));
     let _ = request.respond(response);
-}
-
-fn respond_not_found(request: Request) {
-    let response = Response::from_string("not found")
-        .with_status_code(404)
-        .with_header(header("Content-Type", "text/plain; charset=utf-8"));
-    let _ = request.respond(response);
-}
-
-fn header(name: &'static str, value: &'static str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid header")
-}
-
-fn content_type(path: &str) -> &'static str {
-    let extension = Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| extension.to_ascii_lowercase());
-    match extension.as_deref() {
-        Some("html") => "text/html; charset=utf-8",
-        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("ico") => "image/x-icon",
-        Some("json") | Some("map") => "application/json",
-        Some("woff") => "font/woff",
-        Some("woff2") => "font/woff2",
-        Some("ttf") => "font/ttf",
-        Some("wasm") => "application/wasm",
-        _ => "application/octet-stream",
-    }
-}
-
-fn percent_decode_path(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%'
-            && index + 2 < bytes.len()
-            && let (Some(high), Some(low)) =
-                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
-        {
-            out.push(high * 16 + low);
-            index += 3;
-            continue;
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }

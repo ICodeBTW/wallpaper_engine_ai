@@ -4,12 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
-use tiny_http::{Header, Request, Response, Server};
+use tiny_http::{Request, Response, Server};
 
 use super::SessionInfo;
 use super::assets::{default_ui_dir, respond_index, respond_static, warn_if_ui_missing};
+use super::clip_stream;
 use super::fs_browser::respond_fs;
-use super::media;
+use super::http_support::{header, percent_decode};
 use super::system::{self, CpuSampler};
 use crate::{EngineConfiguration, read_engine_configuration, write_engine_configuration};
 
@@ -152,11 +153,7 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
         if method == "GET" || method == "HEAD" {
             respond_index(request, state.ui_dir.as_deref());
         } else {
-            respond_json(
-                request,
-                405,
-                &serde_json::json!({"error": "method not allowed"}),
-            );
+            respond_method_not_allowed(request);
         }
         return;
     }
@@ -166,13 +163,9 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
         return;
     }
 
-    if let Some(index) = media_clip_index(path) {
+    if let Some(index) = clip_stream_index(path) {
         if method != "GET" && method != "HEAD" {
-            respond_json(
-                request,
-                405,
-                &serde_json::json!({"error": "method not allowed"}),
-            );
+            respond_method_not_allowed(request);
             return;
         }
         let clip_path = state
@@ -181,7 +174,7 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
             .ok()
             .and_then(|ui| ui.clips.get(index).map(|clip| clip.path.clone()));
         match clip_path {
-            Some(clip_path) => media::respond_media(request, &clip_path),
+            Some(clip_path) => clip_stream::respond_clip_stream(request, &clip_path),
             None => respond_json(
                 request,
                 404,
@@ -264,7 +257,7 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
 
 const MAX_CONFIG_BODY: usize = 64 * 1024;
 
-fn media_clip_index(path: &str) -> Option<usize> {
+fn clip_stream_index(path: &str) -> Option<usize> {
     let rest = path.strip_prefix("/api/clips/")?;
     let index = rest.strip_suffix("/media")?;
     if index.is_empty() || index.contains('/') {
@@ -283,9 +276,7 @@ pub(super) fn respond_json<T: Serialize>(request: Request, status: u16, body: &T
     let data = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     let response = Response::from_data(data)
         .with_status_code(status)
-        .with_header(
-            Header::from_bytes("Content-Type", "application/json").expect("valid content-type"),
-        );
+        .with_header(header("Content-Type", "application/json"));
     let _ = request.respond(response);
 }
 
@@ -295,46 +286,15 @@ fn parse_query(query: &str) -> Vec<(String, String)> {
         .filter(|pair| !pair.is_empty())
         .map(|pair| {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            (percent_decode(name), percent_decode(value))
+            (percent_decode(name, true), percent_decode(value, true))
         })
         .collect()
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'%' if index + 2 < bytes.len() => {
-                let high = hex_value(bytes[index + 1]);
-                let low = hex_value(bytes[index + 2]);
-                if let (Some(high), Some(low)) = (high, low) {
-                    out.push(high * 16 + low);
-                    index += 3;
-                } else {
-                    out.push(b'%');
-                    index += 1;
-                }
-            }
-            b'+' => {
-                out.push(b' ');
-                index += 1;
-            }
-            byte => {
-                out.push(byte);
-                index += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
+fn respond_method_not_allowed(request: Request) {
+    respond_json(
+        request,
+        405,
+        &serde_json::json!({"error": "method not allowed"}),
+    );
 }

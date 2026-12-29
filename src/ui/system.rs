@@ -114,13 +114,21 @@ fn distro_name() -> String {
         .unwrap_or_else(|| env::consts::OS.to_string())
 }
 
+struct SessionDescriptor {
+    desktop: String,
+    compositor: String,
+    surface_layer: &'static str,
+    has_drawback: bool,
+    note: &'static str,
+}
+
 fn session_info() -> SessionSystemInfo {
     let current_desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let session_desktop = env::var("XDG_SESSION_DESKTOP").unwrap_or_default();
     let desktop_raw = if !current_desktop.is_empty() {
-        current_desktop.clone()
+        current_desktop
     } else if !session_desktop.is_empty() {
-        session_desktop.clone()
+        session_desktop
     } else {
         String::new()
     };
@@ -128,52 +136,63 @@ fn session_info() -> SessionSystemInfo {
     let hyprland =
         env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() || lower.contains("hyprland");
     let sway = env::var_os("SWAYSOCK").is_some() || lower.contains("sway");
-    let plasma = is_plasma_session() || lower.contains("kde") || lower.contains("plasma");
+    let plasma = is_plasma_session();
     let mutter = lower.contains("gnome") || lower.contains("mutter");
-    let (desktop, compositor) = if plasma {
-        ("KDE Plasma".to_string(), "KWin".to_string())
+    let descriptor = if plasma {
+        SessionDescriptor {
+            desktop: "KDE Plasma".to_string(),
+            compositor: "KWin".to_string(),
+            surface_layer: "Bottom",
+            has_drawback: true,
+            note: "KWin stacks the Background Surface below Plasma's desktop window; the engine uses the Bottom layer on Plasma, which covers desktop icons.",
+        }
     } else if hyprland {
-        ("Hyprland".to_string(), "Hyprland".to_string())
+        SessionDescriptor {
+            desktop: "Hyprland".to_string(),
+            compositor: "Hyprland".to_string(),
+            surface_layer: "Background",
+            has_drawback: false,
+            note: "The Background Surface renders behind desktop icons and windows.",
+        }
     } else if sway {
-        ("Sway".to_string(), "Sway".to_string())
+        SessionDescriptor {
+            desktop: "Sway".to_string(),
+            compositor: "Sway".to_string(),
+            surface_layer: "Background",
+            has_drawback: false,
+            note: "The Background Surface renders behind desktop icons and windows.",
+        }
     } else if mutter {
-        ("GNOME".to_string(), "Mutter".to_string())
+        SessionDescriptor {
+            desktop: "GNOME".to_string(),
+            compositor: "Mutter".to_string(),
+            surface_layer: "Unsupported",
+            has_drawback: true,
+            note: "Mutter does not implement layer-shell, so the daemon cannot present a Background Surface on GNOME.",
+        }
     } else if desktop_raw.is_empty() {
-        ("Unknown".to_string(), "Wayland compositor".to_string())
+        SessionDescriptor {
+            desktop: "Unknown".to_string(),
+            compositor: "Wayland compositor".to_string(),
+            surface_layer: "Background",
+            has_drawback: false,
+            note: "The Background Surface is used; compositor-specific stacking may vary.",
+        }
     } else {
-        (desktop_raw.clone(), desktop_raw)
-    };
-    let (surface_layer, has_drawback, note) = if plasma {
-        (
-            "Bottom".to_string(),
-            true,
-            "KWin stacks the Background layer below Plasma's desktop window; the engine uses the Bottom layer on Plasma, which covers desktop icons.".to_string(),
-        )
-    } else if mutter {
-        (
-            "Unsupported".to_string(),
-            true,
-            "Mutter does not implement layer-shell, so the daemon cannot present a Background Surface on GNOME.".to_string(),
-        )
-    } else if hyprland || sway || lower.contains("wlroots") {
-        (
-            "Background".to_string(),
-            false,
-            "Background layer renders behind desktop icons and windows.".to_string(),
-        )
-    } else {
-        (
-            "Background".to_string(),
-            false,
-            "Background layer presentation; compositor-specific stacking may vary.".to_string(),
-        )
+        SessionDescriptor {
+            desktop: desktop_raw.clone(),
+            compositor: desktop_raw,
+            surface_layer: "Background",
+            has_drawback: false,
+            note: "The Background Surface is used; compositor-specific stacking may vary.",
+        }
     };
     SessionSystemInfo {
-        desktop,
-        compositor,
-        surface_layer,
-        has_drawback,
-        note,
+        desktop: descriptor.desktop,
+        compositor: descriptor.compositor,
+        surface_layer: descriptor.surface_layer.to_string(),
+        has_drawback: descriptor.has_drawback,
+        note: descriptor.note.to_string(),
     }
 }
 

@@ -62,6 +62,12 @@ impl FitMode {
     }
 }
 
+#[derive(Clone)]
+struct PlayableClip {
+    path: PathBuf,
+    duration: f64,
+}
+
 struct Engine {
     mpv: *mut mpv_sys::mpv_handle,
     render: *mut mpv_sys::mpv_render_context,
@@ -71,8 +77,7 @@ struct Engine {
     config_mtime: Option<SystemTime>,
     last_config_poll: Instant,
     clips: Vec<PathBuf>,
-    playable_clips: Vec<PathBuf>,
-    clip_durations: Vec<f64>,
+    playable_clips: Vec<PlayableClip>,
     skipped_files: Vec<String>,
     playable_clip_count: usize,
     mute: bool,
@@ -80,6 +85,7 @@ struct Engine {
     change_frequency: u64,
     slot_index: usize,
     slot_deadline: Option<Instant>,
+    slot_repeats: usize,
     playing: bool,
 }
 
@@ -142,13 +148,11 @@ impl Engine {
         let probe = probe_clips(&scan.clips);
         let ProbeResult {
             playable,
-            durations,
             skipped: probe_skipped,
         } = probe;
         self.skipped_files = merge_skipped(scan.skipped, probe_skipped);
         self.playable_clip_count = playable.len();
-        self.playable_clips = playable.iter().map(|clip| (*clip).clone()).collect();
-        self.clip_durations = durations;
+        self.playable_clips = playable;
         self.change_frequency = config.change_frequency;
         // A **Wallpaper Playlist** rebuild re-probes the **Clip Folder** and
         // restarts the slots, so it only runs when the resolved clip list
@@ -158,7 +162,13 @@ impl Engine {
             self.clips = scan.clips;
             self.playing = self.start_playlist();
         } else if frequency_changed && self.playing {
-            self.reset_slot_deadline();
+            if self.slot_coverage_seconds() + 0.001 < self.change_frequency as f64 {
+                // The loaded merged repeats cannot cover the longer slot;
+                // reload the current clip with enough repeats.
+                self.playing = self.load_current_slot();
+            } else {
+                self.reset_slot_deadline();
+            }
         }
     }
 
@@ -173,7 +183,8 @@ impl Engine {
         if self.playable_clips.len() == 1 {
             self.slot_index = 0;
             self.slot_deadline = None;
-            let loaded = load_repeated_clip(self.mpv, &self.playable_clips[0], MERGED_REPEATS);
+            self.slot_repeats = MERGED_REPEATS;
+            let loaded = load_repeated_clip(self.mpv, &self.playable_clips[0].path, MERGED_REPEATS);
             if !loaded {
                 log_warn("failed to load the Wallpaper Playlist");
             }
@@ -187,18 +198,21 @@ impl Engine {
         let Some(clip) = self.playable_clips.get(self.slot_index).cloned() else {
             return false;
         };
-        let duration = self
-            .clip_durations
-            .get(self.slot_index)
-            .copied()
-            .unwrap_or(0.0);
-        let repeats = slot_repeats(duration, self.change_frequency);
+        let repeats = slot_repeats(clip.duration, self.change_frequency);
+        self.slot_repeats = repeats;
         self.slot_deadline = None;
-        let loaded = load_repeated_clip(self.mpv, &clip, repeats);
+        let loaded = load_repeated_clip(self.mpv, &clip.path, repeats);
         if !loaded {
             log_warn("failed to load the next Wallpaper Clip");
         }
         loaded
+    }
+
+    fn slot_coverage_seconds(&self) -> f64 {
+        self.playable_clips
+            .get(self.slot_index)
+            .map(|clip| clip.duration * self.slot_repeats as f64)
+            .unwrap_or(0.0)
     }
 
     fn reset_slot_deadline(&mut self) {
@@ -255,7 +269,7 @@ impl Engine {
         self.playable_clips
             .get(self.slot_index)
             .or_else(|| self.playable_clips.first())
-            .map(|clip| clip.to_string_lossy().into_owned())
+            .map(|clip| clip.path.to_string_lossy().into_owned())
     }
 }
 
@@ -271,16 +285,16 @@ fn slot_repeats(duration: f64, change_frequency: u64) -> usize {
 fn clip_info(index: usize, path: &Path) -> ui::ClipInfo {
     ui::ClipInfo {
         index,
-        name: skipped_name(path),
+        name: file_name(path),
         path: path.to_string_lossy().into_owned(),
     }
 }
 
-fn clip_infos(playable: &[&PathBuf]) -> Vec<ui::ClipInfo> {
+fn clip_infos(playable: &[PlayableClip]) -> Vec<ui::ClipInfo> {
     playable
         .iter()
         .enumerate()
-        .map(|(index, clip)| clip_info(index, clip))
+        .map(|(index, clip)| clip_info(index, &clip.path))
         .collect()
 }
 
@@ -327,10 +341,15 @@ pub fn log_warn(message: &str) {
 /// Whether the current session is KDE Plasma, where KWin stacks a
 /// layer-shell Background surface below Plasma's desktop window.
 pub fn is_plasma_session() -> bool {
+    let looks_plasma = |value: &str| {
+        value.split(':').any(|name| {
+            name.eq_ignore_ascii_case("KDE") || name.to_ascii_lowercase().contains("plasma")
+        })
+    };
     let current_desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    current_desktop
-        .split(':')
-        .any(|name| name.eq_ignore_ascii_case("KDE"))
+    let session_desktop = std::env::var("XDG_SESSION_DESKTOP").unwrap_or_default();
+    looks_plasma(&current_desktop)
+        || looks_plasma(&session_desktop)
         || std::env::var_os("KDE_FULL_SESSION").is_some()
 }
 
@@ -494,7 +513,7 @@ struct ClipScan {
     skipped: Vec<String>,
 }
 
-fn skipped_name(path: &Path) -> String {
+fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
@@ -758,15 +777,62 @@ fn load_repeated_clip(mpv: *mut mpv_sys::mpv_handle, clip: &Path, repeats: usize
     if repeats == 0 {
         return false;
     }
-    if !load_clip(mpv, clip, c"replace") {
+    if repeats == 1 {
+        return load_clip(mpv, clip, c"replace");
+    }
+    // `loadlist` runs mpv's playlist preparation, which merges repeated
+    // entries into one EDL at runtime; appending via `loadfile` after playback
+    // has started skips that merge and leaves a Loop Boundary glitch.
+    let Ok(clip_text) = fs::canonicalize(clip).and_then(|path| {
+        path.into_os_string()
+            .into_string()
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 path"))
+    }) else {
+        log_warn(&format!(
+            "failed to load {}: path is not valid UTF-8",
+            clip.display()
+        ));
+        return false;
+    };
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let temp_path = std::env::temp_dir().join(format!(
+        "wallpaper-engine-playlist-{}-{nonce}.m3u",
+        std::process::id()
+    ));
+    let mut contents = String::with_capacity(clip_text.len() * repeats.min(64) + repeats);
+    for _ in 0..repeats {
+        contents.push_str(&clip_text);
+        contents.push('\n');
+    }
+    if let Err(err) = fs::write(&temp_path, contents) {
+        log_warn(&format!(
+            "failed to write temporary Wallpaper Playlist {}: {err}",
+            temp_path.display()
+        ));
         return false;
     }
-    for _ in 1..repeats {
-        if !load_clip(mpv, clip, c"append") {
-            return false;
-        }
+    let Some(temp_c) = path_to_cstring(&temp_path) else {
+        let _ = fs::remove_file(&temp_path);
+        return false;
+    };
+    let mut args = [
+        c"loadlist".as_ptr(),
+        temp_c.as_ptr(),
+        c"replace".as_ptr(),
+        ptr::null(),
+    ];
+    let loaded = unsafe { mpv_sys::mpv_command(mpv, args.as_mut_ptr()) } >= 0;
+    let _ = fs::remove_file(&temp_path);
+    if !loaded {
+        log_warn(&format!(
+            "failed to load {}: libmpv rejected the playlist",
+            clip.display()
+        ));
     }
-    true
+    loaded
 }
 
 fn stop_playback(mpv: *mut mpv_sys::mpv_handle) {
@@ -774,13 +840,12 @@ fn stop_playback(mpv: *mut mpv_sys::mpv_handle) {
     unsafe { mpv_sys::mpv_command(mpv, args.as_mut_ptr()) };
 }
 
-struct ProbeResult<'a> {
-    playable: Vec<&'a PathBuf>,
-    durations: Vec<f64>,
+struct ProbeResult {
+    playable: Vec<PlayableClip>,
     skipped: Vec<String>,
 }
 
-fn probe_clips(clips: &[PathBuf]) -> ProbeResult<'_> {
+fn probe_clips(clips: &[PathBuf]) -> ProbeResult {
     let mpv = match Mpv::with_initializer(|init| {
         init.set_option("config", "no")?;
         init.set_option("vo", "null")?;
@@ -793,18 +858,16 @@ fn probe_clips(clips: &[PathBuf]) -> ProbeResult<'_> {
             log_warn(&format!("probe: mpv initialization failed: {err}"));
             return ProbeResult {
                 playable: Vec::new(),
-                durations: Vec::new(),
-                skipped: clips.iter().map(|clip| skipped_name(clip)).collect(),
+                skipped: clips.iter().map(|clip| file_name(clip)).collect(),
             };
         }
     };
 
     let mut playable = Vec::new();
-    let mut durations = Vec::new();
     let mut skipped = Vec::new();
     for clip in clips {
         if !load_clip(mpv.ctx.as_ptr(), clip, c"replace") {
-            skipped.push(skipped_name(clip));
+            skipped.push(file_name(clip));
             continue;
         }
         if wait_for_video_dimensions(mpv.ctx.as_ptr(), Some(clip), PROBE_TIMEOUT).is_some() {
@@ -819,27 +882,24 @@ fn probe_clips(clips: &[PathBuf]) -> ProbeResult<'_> {
                 }
                 thread::sleep(Duration::from_millis(1));
             }
-            playable.push(clip);
-            durations.push(duration);
+            playable.push(PlayableClip {
+                path: (*clip).clone(),
+                duration,
+            });
         } else {
             log_warn(&format!(
                 "skipping {}: no decodable video stream",
                 clip.display()
             ));
-            skipped.push(skipped_name(clip));
+            skipped.push(file_name(clip));
         }
     }
-    ProbeResult {
-        playable,
-        durations,
-        skipped,
-    }
+    ProbeResult { playable, skipped }
 }
 
 unsafe fn create_engine(spec: &EngineSpec, gl_context: Option<GlContext>) -> *mut c_void {
     let ProbeResult {
         playable,
-        durations,
         skipped: probe_skipped,
     } = probe_clips(&spec.clips);
     let skipped = merge_skipped(spec.skipped.clone(), probe_skipped);
@@ -847,7 +907,6 @@ unsafe fn create_engine(spec: &EngineSpec, gl_context: Option<GlContext>) -> *mu
         log_warn("no playable Wallpaper Clips found; leaving render surface transparent");
         return ptr::null_mut();
     }
-    let playable_clips: Vec<PathBuf> = playable.iter().map(|clip| (*clip).clone()).collect();
     let playable_count = playable.len();
 
     let gl = gl_context.is_some();
@@ -868,8 +927,7 @@ unsafe fn create_engine(spec: &EngineSpec, gl_context: Option<GlContext>) -> *mu
         config_mtime: spec.config_mtime,
         last_config_poll: Instant::now(),
         clips: spec.clips.clone(),
-        playable_clips,
-        clip_durations: durations,
+        playable_clips: playable,
         skipped_files: skipped,
         playable_clip_count: playable_count,
         mute: spec.mute,
@@ -877,6 +935,7 @@ unsafe fn create_engine(spec: &EngineSpec, gl_context: Option<GlContext>) -> *mu
         change_frequency: spec.change_frequency,
         slot_index: 0,
         slot_deadline: None,
+        slot_repeats: 0,
         playing: false,
     };
 
@@ -971,7 +1030,7 @@ pub unsafe fn engine_clips(engine: *mut c_void) -> Vec<ui::ClipInfo> {
         .playable_clips
         .iter()
         .enumerate()
-        .map(|(index, clip)| clip_info(index, clip))
+        .map(|(index, clip)| clip_info(index, &clip.path))
         .collect()
 }
 
@@ -983,7 +1042,6 @@ pub fn engine_snapshot_from_config(path: &Path) -> (ui::EngineStatus, Vec<ui::Cl
     let ProbeResult {
         playable,
         skipped: probe_skipped,
-        ..
     } = probe_clips(&scan.clips);
     let skipped = merge_skipped(scan.skipped, probe_skipped);
     let status = ui::EngineStatus {
@@ -992,12 +1050,6 @@ pub fn engine_snapshot_from_config(path: &Path) -> (ui::EngineStatus, Vec<ui::Cl
         current_clip: None,
     };
     (status, clip_infos(&playable))
-}
-
-/// The **Engine Status** of the **Engine Configuration** at `path`, used when
-/// no engine is running yet.
-pub fn engine_status_from_config(path: &Path) -> ui::EngineStatus {
-    engine_snapshot_from_config(path).0
 }
 
 unsafe fn clip_path_from_c(clip_path: *const c_char) -> Option<PathBuf> {

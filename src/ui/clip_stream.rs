@@ -1,8 +1,9 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 
-use tiny_http::{Header, Request, Response, StatusCode};
+use tiny_http::{Request, Response, StatusCode};
+
+use super::http_support::{content_type, header, respond_plain};
 
 enum RangeOutcome {
     Full,
@@ -12,7 +13,7 @@ enum RangeOutcome {
 
 /// Streams one playable **Wallpaper Clip** file, honoring a single HTTP byte
 /// range so the browser's `<video>` element can buffer and seek.
-pub(super) fn respond_media(request: Request, path: &str) {
+pub(super) fn respond_clip_stream(request: Request, path: &str) {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) => {
@@ -48,8 +49,10 @@ pub(super) fn respond_media(request: Request, path: &str) {
         RangeOutcome::Unsatisfiable => {
             let response = Response::from_data(Vec::new())
                 .with_status_code(416)
-                .with_header(header("Content-Range", &format!("bytes */{length}")))
-                .with_header(header("Accept-Ranges", "bytes"));
+                .with_header(header("Content-Type", content_type(path)))
+                .with_header(header("Cache-Control", "no-store"))
+                .with_header(header("Accept-Ranges", "bytes"))
+                .with_header(header("Content-Range", &format!("bytes */{length}")));
             let _ = request.respond(response);
             return;
         }
@@ -60,7 +63,7 @@ pub(super) fn respond_media(request: Request, path: &str) {
     }
     let count = if end >= start { end - start + 1 } else { 0 };
     let mut headers = vec![
-        header("Content-Type", media_content_type(path)),
+        header("Content-Type", content_type(path)),
         header("Accept-Ranges", "bytes"),
         header("Cache-Control", "no-store"),
     ];
@@ -122,31 +125,4 @@ fn parse_range(header: &str, length: u64) -> RangeOutcome {
         (start, end)
     };
     RangeOutcome::Partial(start, end)
-}
-
-fn media_content_type(path: &str) -> &'static str {
-    let extension = Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| extension.to_ascii_lowercase());
-    match extension.as_deref() {
-        Some("mp4") | Some("m4v") => "video/mp4",
-        Some("webm") => "video/webm",
-        Some("mkv") => "video/x-matroska",
-        Some("mov") => "video/quicktime",
-        Some("avi") => "video/x-msvideo",
-        Some("ogv") => "video/ogg",
-        _ => "application/octet-stream",
-    }
-}
-
-fn header(name: &'static str, value: &str) -> Header {
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("valid header")
-}
-
-fn respond_plain(request: Request, status: u16, message: String) {
-    let response = Response::from_string(message)
-        .with_status_code(status)
-        .with_header(header("Content-Type", "text/plain; charset=utf-8"));
-    let _ = request.respond(response);
 }

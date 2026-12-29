@@ -3,10 +3,11 @@
 
 mod assets;
 mod browser;
+mod clip_stream;
 mod embedded_ui;
 mod fs_browser;
 mod http;
-mod media;
+mod http_support;
 mod session;
 mod system;
 
