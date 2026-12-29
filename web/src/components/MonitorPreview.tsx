@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { mediaUrl, type ClipInfo } from '../api';
+import { findClip, mediaUrl, type ClipInfo } from '../api';
 
 interface MonitorPreviewProps {
   currentClip: string | null;
@@ -9,7 +9,7 @@ interface MonitorPreviewProps {
 
 export function MonitorPreview({ currentClip, clips }: MonitorPreviewProps) {
   const reduceMotion = useReducedMotion();
-  const clip = clips.find((entry) => entry.path === currentClip);
+  const clip = findClip(clips, currentClip);
   const clipIndex = clip ? clip.index : -1;
   const [failedIndex, setFailedIndex] = useState<number | null>(null);
 

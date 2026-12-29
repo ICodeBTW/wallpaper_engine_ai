@@ -21,3 +21,4 @@
 - Implemented `web/` React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + Motion SPA with Cursor-style dark dashboard, inline folder browser, monitor-styled Live Preview, Engine Status, and System Info.
 - Added `scripts/build-ui.sh`, updated install/check/uninstall/verify scripts, `.gitignore`, `README.md`, and `docs/agents/build.md`.
 - Verified with `./scripts/check.sh`: UI build, TypeScript typecheck, cargo fmt/clippy, 28 tests (playlist 13, seamless_loop 6, settings_ui 9), and glossary check pass.
+- Code review findings fixed: README/ADR warning wording aligned, README manual checklist includes Change Frequency, shared UI primitives and glyphs, shared clip lookup/tokenized URL helpers, typed Fit Mode, split App into Configuration/Preview/Status/System cards, removed unused theme tokens and npm preview script, and reduced-motion disables press scale.

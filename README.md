@@ -138,7 +138,7 @@ On the live Wayland session, also confirm manually:
 - A vertical 9:16 clip fills a 16:9 output with overflow cropped (**Cover Fit**).
 - The **Loop Boundary** has no blank frame, stall, or visible jump (**Seamless Loop**).
 - A missing or unplayable **Clip Folder** leaves the compositor's own background visible.
-- Live reload takes effect when editing **Clip Folder**, **Mute**, or **Fit Mode**.
+- Live reload takes effect when editing **Clip Folder**, **Mute**, **Fit Mode**, or **Change Frequency**.
 - The tray icon and menu work on Plasma and a wlroots bar such as waybar; the icon appears when the tray host starts after the daemon.
 - `wallpaper-engine ui` opens the tokenized React **Engine Settings UI** in the browser, the **Live Preview** monitor follows the applied **Wallpaper Clip**, **System Info** shows host/session/compatibility/performance, and the service restarts after a failure.
 - Removing `~/.local/share/wallpaper_engine/ui/index.html` serves the fallback **Engine Settings UI** with a visible build-failure banner and logs a warning.

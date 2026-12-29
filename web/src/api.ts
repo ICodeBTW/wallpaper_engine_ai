@@ -53,10 +53,14 @@ export interface SystemInfo {
 
 export const token = new URLSearchParams(window.location.search).get('token') ?? '';
 
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+export function tokenizedUrl(path: string): string {
   const url = new URL(path, window.location.origin);
   url.searchParams.set('token', token);
-  const response = await fetch(url, init);
+  return url.toString();
+}
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(tokenizedUrl(path), init);
   const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
     const error = typeof data.error === 'string' ? data.error : `HTTP ${response.status}`;
@@ -66,7 +70,11 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export function mediaUrl(index: number): string {
-  return `/api/clips/${index}/media?token=${encodeURIComponent(token)}`;
+  return tokenizedUrl(`/api/clips/${index}/media`);
+}
+
+export function findClip(clips: ClipInfo[], path: string | null): ClipInfo | undefined {
+  return path ? clips.find((clip) => clip.path === path) : undefined;
 }
 
 export function errorMessage(error: unknown): string {

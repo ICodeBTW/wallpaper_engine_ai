@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { api, errorMessage, type DirectoryListing } from '../api';
+import { FolderGlyph } from './ui';
 
 interface FolderBrowserProps {
   open: boolean;
@@ -110,19 +111,7 @@ export function FolderBrowser({ open, initialPath, onClose, onUse }: FolderBrows
                         onClick={() => void loadDirectories(directory.path)}
                         className="group flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-ink-200 transition-colors duration-150 hover:bg-white/[0.05] hover:text-ink-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-400/60"
                       >
-                        <svg
-                          aria-hidden="true"
-                          viewBox="0 0 16 16"
-                          className="h-3.5 w-3.5 shrink-0 text-ink-500 transition-colors duration-150 group-hover:text-accent-400"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.4"
-                        >
-                          <path
-                            d="M1.8 4.2c0-.66.54-1.2 1.2-1.2h3l1.3 1.5h5.7c.66 0 1.2.54 1.2 1.2v6.1c0 .66-.54 1.2-1.2 1.2H3c-.66 0-1.2-.54-1.2-1.2V4.2Z"
-                            strokeLinejoin="round"
-                          />
-                        </svg>
+                        <FolderGlyph className="h-3.5 w-3.5 shrink-0 text-ink-500 transition-colors duration-150 group-hover:text-accent-400" />
                         <span className="truncate">{directory.name}</span>
                       </button>
                     </li>
@@ -146,7 +135,7 @@ export function FolderBrowser({ open, initialPath, onClose, onUse }: FolderBrows
                 onClick={() => {
                   if (listing) onUse(listing.path);
                 }}
-                className="shrink-0 rounded-lg bg-accent-500 px-3 py-1.5 text-xs font-medium text-ink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] transition-all duration-150 hover:bg-accent-400 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none"
+                className="shrink-0 rounded-lg bg-accent-500 px-3 py-1.5 text-xs font-medium text-ink-950 shadow-[inset_0_1px_0_rgba(255,255,255,0.25)] transition-all duration-150 hover:bg-accent-400 active:scale-[0.96] disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none motion-reduce:active:scale-100"
               >
                 Use This Folder
               </button>
