@@ -1,14 +1,17 @@
-//! The **Engine Settings UI**: an embedded local web page and JSON API served
-//! on `127.0.0.1` with a per-session token required on API requests.
+//! The **Engine Settings UI**: a local web app and JSON API served on
+//! `127.0.0.1` with a per-session token required on API requests.
 
+mod assets;
 mod browser;
 mod embedded_ui;
 mod fs_browser;
 mod http;
+mod media;
 mod session;
+mod system;
 
 pub use browser::{open_engine_settings_ui, open_in_browser};
-pub use http::{EngineStatus, SettingsServer};
+pub use http::{ClipInfo, EngineStatus, SettingsServer, UiState};
 pub use session::{DEFAULT_PORT, UiSession, read_session, settings_port, write_session};
 
 /// The session file the daemon writes so `wallpaper-engine ui` can find the

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use super::http::{EngineStatus, SettingsServer};
+use super::http::{SettingsServer, UiState};
 use super::{SessionInfo, engine_settings_url};
 use crate::default_config_path;
 
@@ -94,9 +94,9 @@ pub struct UiSession {
 
 impl UiSession {
     /// Binds the configured port, writes the session file, and starts serving.
-    pub fn start(config_path: PathBuf, status: Arc<Mutex<EngineStatus>>) -> Result<Self, String> {
+    pub fn start(config_path: PathBuf, ui: Arc<Mutex<UiState>>) -> Result<Self, String> {
         let port = settings_port()?;
-        let server = SettingsServer::bind(config_path, status, port)?;
+        let server = SettingsServer::bind(config_path, ui, port)?;
         let session_path = write_session(server.session_info())?;
         server.spawn();
         Ok(Self {

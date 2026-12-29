@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use wallpaper_engine_ai::ui::{EngineStatus, SettingsServer};
+use wallpaper_engine_ai::ui::{ClipInfo, EngineStatus, SettingsServer, UiState};
 
 struct HttpResponse {
     status: u16,
+    headers: String,
     body: String,
 }
 
@@ -57,6 +58,7 @@ fn request(port: u16, method: &str, path: &str, body: Option<&str>) -> HttpRespo
         .expect("response status line");
     HttpResponse {
         status,
+        headers,
         body: String::from_utf8_lossy(&raw[header_end..header_end + content_length]).into_owned(),
     }
 }
@@ -76,7 +78,21 @@ fn temp_config(name: &str, body: &str) -> (PathBuf, PathBuf) {
 }
 
 fn start_server(config: PathBuf, status: EngineStatus) -> SettingsServer {
-    let server = SettingsServer::bind(config, Arc::new(Mutex::new(status)), 0)
+    start_server_with_state(config, status, Vec::new(), None)
+}
+
+fn start_server_with_state(
+    config: PathBuf,
+    status: EngineStatus,
+    clips: Vec<ClipInfo>,
+    ui_dir: Option<PathBuf>,
+) -> SettingsServer {
+    let state = Arc::new(Mutex::new(UiState {
+        status,
+        clips,
+        fps: 60.0,
+    }));
+    let server = SettingsServer::bind_with_ui_dir(config, state, 0, ui_dir)
         .expect("settings server should bind an ephemeral port");
     server.spawn();
     server
@@ -123,14 +139,15 @@ fn api_requires_the_session_token_and_returns_engine_configuration() {
     let _ = fs::remove_dir_all(&dir);
 }
 #[test]
-fn root_serves_the_embedded_engine_settings_ui() {
+fn root_serves_the_fallback_ui_when_the_build_is_missing() {
     let (dir, config) = temp_config("root", "");
     let server = start_server(config, EngineStatus::default());
     let port = server.port();
 
     let response = request(port, "GET", "/", None);
-    assert_eq!(response.status, 200);
+    assert_eq!(response.status, 503);
     for marker in [
+        "Engine Settings UI build failed",
         "Engine Settings",
         "Clip Folder",
         "Mute",
@@ -142,9 +159,51 @@ fn root_serves_the_embedded_engine_settings_ui() {
     ] {
         assert!(
             response.body.contains(marker),
-            "embedded UI should mention {marker:?}"
+            "fallback UI should mention {marker:?}"
         );
     }
+    assert!(
+        response
+            .headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn root_serves_the_installed_spa_and_static_assets() {
+    let (dir, config) = temp_config("spa", "");
+    let ui_dir = dir.join("ui");
+    fs::create_dir_all(ui_dir.join("assets")).unwrap();
+    fs::write(ui_dir.join("index.html"), "<div id=\"root\"></div>").unwrap();
+    fs::write(ui_dir.join("assets/app-123.js"), "console.log('spa');").unwrap();
+    fs::write(dir.join("secret.txt"), "not served from parent").unwrap();
+
+    let server = start_server_with_state(config, EngineStatus::default(), Vec::new(), Some(ui_dir));
+    let port = server.port();
+
+    let index = request(port, "GET", "/", None);
+    assert_eq!(index.status, 200);
+    assert_eq!(index.body, "<div id=\"root\"></div>");
+    assert!(
+        index
+            .headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
+
+    let asset = request(port, "GET", "/assets/app-123.js", None);
+    assert_eq!(asset.status, 200);
+    assert_eq!(asset.body, "console.log('spa');");
+    let asset_headers = asset.headers.to_ascii_lowercase();
+    assert!(asset_headers.contains("content-type: text/javascript"));
+    assert!(asset_headers.contains("cache-control: public, max-age=31536000, immutable"));
+
+    assert_eq!(request(port, "GET", "/assets/missing.js", None).status, 404);
+    assert_eq!(request(port, "GET", "/../secret.txt", None).status, 404);
+    assert_eq!(request(port, "GET", "/..%2fsecret.txt", None).status, 404);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -177,7 +236,8 @@ fit_mode=cover
     let update = serde_json::json!({
         "clip_dir": "/tmp/new clips",
         "mute": false,
-        "fit_mode": "cover"
+        "fit_mode": "cover",
+        "change_frequency": 7200
     })
     .to_string();
     let response = request(
@@ -194,11 +254,13 @@ fit_mode=cover
     assert_eq!(body["clip_dir"], "/tmp/new clips");
     assert_eq!(body["mute"], false);
     assert_eq!(body["fit_mode"], "cover");
+    assert_eq!(body["change_frequency"], 7200);
 
     let saved = fs::read_to_string(&config).unwrap();
     assert!(saved.contains("clip_dir=/tmp/new clips\n"));
     assert!(saved.contains("mute=false\n"));
     assert!(saved.contains("fit_mode=cover\n"));
+    assert!(saved.contains("change_frequency=7200\n"));
     let leftovers: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -213,7 +275,9 @@ fit_mode=cover
         port,
         "POST",
         &format!("/api/config?token={token}"),
-        Some("{\"clip_dir\":\"/tmp/x\",\"mute\":true,\"fit_mode\":\"stretch\"}"),
+        Some(
+            "{\"clip_dir\":\"/tmp/x\",\"mute\":true,\"fit_mode\":\"stretch\",\"change_frequency\":3600}",
+        ),
     );
     assert_eq!(invalid.status, 400);
     assert!(
@@ -223,7 +287,154 @@ fit_mode=cover
         "an invalid update must leave the Engine Configuration unchanged"
     );
 
+    let invalid_frequency = request(
+        port,
+        "POST",
+        &format!("/api/config?token={token}"),
+        Some(
+            "{\"clip_dir\":\"/tmp/x\",\"mute\":true,\"fit_mode\":\"cover\",\"change_frequency\":0}",
+        ),
+    );
+    assert_eq!(invalid_frequency.status, 400);
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains("change_frequency=7200\n"),
+        "a zero Change Frequency must leave the Engine Configuration unchanged"
+    );
+
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_clips_lists_playable_clips_and_media_supports_ranges() {
+    let (dir, config) = temp_config("media", "");
+    let clip = dir.join("clip.mp4");
+    fs::write(&clip, b"0123456789abcdef").unwrap();
+    let clips = vec![ClipInfo {
+        index: 0,
+        name: "clip.mp4".to_string(),
+        path: clip.to_string_lossy().into_owned(),
+    }];
+    let server = start_server_with_state(config, EngineStatus::default(), clips, None);
+    let port = server.port();
+    let token = server.token().to_string();
+
+    assert_eq!(request(port, "GET", "/api/clips", None).status, 401);
+    assert_eq!(request(port, "GET", "/api/clips/0/media", None).status, 401);
+
+    let list = request(port, "GET", &format!("/api/clips?token={token}"), None);
+    assert_eq!(list.status, 200);
+    let body: Value = serde_json::from_str(&list.body).unwrap();
+    assert_eq!(body["clips"][0]["name"], "clip.mp4");
+    assert_eq!(body["clips"][0]["path"], clip.to_string_lossy().as_ref());
+
+    let full = request(
+        port,
+        "GET",
+        &format!("/api/clips/0/media?token={token}"),
+        None,
+    );
+    assert_eq!(full.status, 200);
+    assert_eq!(full.body, "0123456789abcdef");
+    let full_headers = full.headers.to_ascii_lowercase();
+    assert!(full_headers.contains("content-type: video/mp4"));
+    assert!(full_headers.contains("accept-ranges: bytes"));
+
+    // A ranged request needs a custom header, so send it over a raw connection.
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let raw_request = format!(
+        "GET /api/clips/0/media?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nRange: bytes=2-5\r\n\r\n"
+    );
+    stream.write_all(raw_request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    assert!(
+        text.starts_with("HTTP/1.1 206"),
+        "expected 206, got: {text}"
+    );
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("content-range: bytes 2-5/16")
+    );
+    assert!(text.ends_with("2345"), "expected ranged bytes, got: {text}");
+
+    assert_eq!(
+        request(
+            port,
+            "GET",
+            &format!("/api/clips/9/media?token={token}"),
+            None
+        )
+        .status,
+        404
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_system_returns_host_session_and_performance() {
+    let (dir, config) = temp_config("system", "");
+    let server = start_server(config, EngineStatus::default());
+    let port = server.port();
+    let token = server.token().to_string();
+
+    assert_eq!(request(port, "GET", "/api/system", None).status, 401);
+
+    let response = request(port, "GET", &format!("/api/system?token={token}"), None);
+    assert_eq!(response.status, 200);
+    let body: Value = serde_json::from_str(&response.body).unwrap();
+    assert!(body["host"]["distro"].is_string());
+    assert!(body["host"]["kernel"].is_string());
+    assert!(body["host"]["arch"].is_string());
+    assert!(body["session"]["desktop"].is_string());
+    assert!(body["session"]["compositor"].is_string());
+    assert!(body["session"]["surface_layer"].is_string());
+    assert!(body["session"]["note"].is_string());
+    assert!(body["session"]["has_drawback"].is_boolean());
+    assert_eq!(body["performance"]["fps"], 60.0);
+    assert!(body["performance"]["cpu_percent"].is_number());
+    assert!(body["performance"]["rss_bytes"].as_u64().unwrap() > 0);
+    assert!(body["performance"]["threads"].as_u64().unwrap() > 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_config_defaults_missing_and_invalid_change_frequency_to_one_hour() {
+    let (dir, config) = temp_config("frequency-default", "clip_dir=/tmp/clips\nmute=false\n");
+    let server = start_server(config, EngineStatus::default());
+    let port = server.port();
+    let token = server.token().to_string();
+    let response = request(port, "GET", &format!("/api/config?token={token}"), None);
+    assert_eq!(response.status, 200);
+    let body: Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(body["change_frequency"], 3600);
+
+    let (invalid_dir, invalid_config) = temp_config(
+        "frequency-invalid",
+        "clip_dir=/tmp/clips\nchange_frequency=0\n",
+    );
+    let invalid_server = start_server(invalid_config, EngineStatus::default());
+    let invalid_port = invalid_server.port();
+    let invalid_token = invalid_server.token().to_string();
+    let response = request(
+        invalid_port,
+        "GET",
+        &format!("/api/config?token={invalid_token}"),
+        None,
+    );
+    assert_eq!(response.status, 200);
+    let body: Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(body["change_frequency"], 3600);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&invalid_dir);
 }
 
 #[test]

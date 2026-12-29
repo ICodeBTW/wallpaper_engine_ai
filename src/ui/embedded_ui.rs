@@ -18,9 +18,14 @@ fieldset { border: 1px solid #bbb; padding: 1rem; margin: 0 0 1.5rem; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
 dt { font-weight: 600; }
 dd { margin: 0; word-break: break-all; }
+.build-warning { border: 1px solid #b45309; background: #fff7ed; color: #7c2d12; padding: 0.75rem 1rem; border-radius: 6px; margin-bottom: 1.5rem; }
+.build-warning code { font-family: monospace; }
 </style>
 </head>
 <body>
+<div class="build-warning" role="alert">
+<strong>Engine Settings UI build failed.</strong> The React build was not found, so this built-in fallback is being shown. Run <code>scripts/build-ui.sh</code> or <code>scripts/install.sh</code> to rebuild it.
+</div>
 <h1>Engine Settings</h1>
 <fieldset>
 <legend>Engine Configuration</legend>

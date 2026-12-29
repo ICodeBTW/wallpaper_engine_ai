@@ -26,3 +26,8 @@ tiny_http = "0.12"
 wayland-client = { version = "0.31.15", features = ["system"] }
 wayland-egl = "0.32.11"
 wayland-protocols-wlr = "0.3.12"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -28,14 +28,27 @@ use wayland_client::protocol::{wl_output, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 use wayland_egl::WlEglSurface;
 
-use wallpaper_engine_ai::ui::{EngineStatus, UiSession, open_in_browser};
+use wallpaper_engine_ai::ui::{UiSession, UiState, open_in_browser};
 use wallpaper_engine_ai::{
-    config_mtime, default_config_path, engine_status, engine_status_from_config, log_warn,
-    we_engine_create_from_config_gl, we_engine_destroy, we_engine_is_playing, we_engine_render_gl,
-    we_engine_resize,
+    config_mtime, default_config_path, engine_clips, engine_snapshot_from_config, engine_status,
+    is_plasma_session, log_warn, we_engine_create_from_config_gl, we_engine_destroy,
+    we_engine_has_frame, we_engine_is_playing, we_engine_render_gl, we_engine_resize,
 };
 
 const SURFACE_NAMESPACE: &str = "wallpaper-engine";
+
+/// KWin maps the layer-shell Background layer to its DesktopLayer, where it is
+/// stacked below Plasma's desktop window and hidden by Plasma's own wallpaper.
+/// On Plasma the Bottom layer presents above that desktop window (covering
+/// desktop icons) and below normal windows.
+fn background_surface_layer() -> Layer {
+    if is_plasma_session() {
+        Layer::Bottom
+    } else {
+        Layer::Background
+    }
+}
+
 /// The longest the event loop waits before running a tick: a render tick paid
 /// at the fastest output's refresh rate, and a poll every [`POLL_INTERVAL`].
 const TICK_INTERVAL: Duration = Duration::from_millis(8);
@@ -218,13 +231,15 @@ struct Daemon {
     wl_display: *mut c_void,
     config_path: Option<PathBuf>,
     surfaces: Vec<BackgroundSurface>,
-    status: Arc<Mutex<EngineStatus>>,
+    ui_state: Arc<Mutex<UiState>>,
     /// Whether the status was computed from the config file's current mtime.
     status_refreshed: bool,
     /// Config mtime the last config-based status refresh used.
     status_refreshed_config_mtime: Option<SystemTime>,
     last_poll: Instant,
     last_render: Instant,
+    fps_window_start: Instant,
+    fps_frames: u64,
     running: bool,
 }
 
@@ -310,10 +325,10 @@ pub fn run() -> Result<(), String> {
         None => ptr::null(),
     });
 
-    let status = Arc::new(Mutex::new(EngineStatus::default()));
+    let ui_state = Arc::new(Mutex::new(UiState::default()));
     let _settings_ui = match default_config_path() {
         Some(config_path) => {
-            let session = UiSession::start(config_path, Arc::clone(&status))?;
+            let session = UiSession::start(config_path, Arc::clone(&ui_state))?;
             log_warn(&format!(
                 "Engine Settings UI listening on 127.0.0.1:{}",
                 session.port()
@@ -352,11 +367,13 @@ pub fn run() -> Result<(), String> {
         wl_display,
         config_path: default_config_path(),
         surfaces: Vec::new(),
-        status,
+        ui_state,
         status_refreshed: false,
         status_refreshed_config_mtime: None,
         last_poll: Instant::now(),
         last_render: Instant::now(),
+        fps_window_start: Instant::now(),
+        fps_frames: 0,
         running: true,
     };
 
@@ -397,7 +414,7 @@ impl Daemon {
         let layer_surface = self.layer_shell.create_layer_surface(
             qh,
             wl_surface,
-            Layer::Background,
+            background_surface_layer(),
             Some(SURFACE_NAMESPACE),
             Some(output),
         );
@@ -480,6 +497,15 @@ impl Daemon {
                 self.render_at(index);
             }
         }
+        let fps_elapsed = self.fps_window_start.elapsed();
+        if fps_elapsed >= Duration::from_secs(1) {
+            let fps = self.fps_frames as f64 / fps_elapsed.as_secs_f64();
+            if let Ok(mut ui) = self.ui_state.lock() {
+                ui.fps = fps;
+            }
+            self.fps_window_start = Instant::now();
+            self.fps_frames = 0;
+        }
     }
 
     /// The interval between render ticks: the fastest output refresh rate, or
@@ -504,8 +530,10 @@ impl Daemon {
             // SAFETY: the engine lives in a Renderer owned by the daemon and is
             // only read from the daemon thread.
             let status = unsafe { engine_status(engine) };
-            if let Ok(mut shared) = self.status.lock() {
-                *shared = status;
+            let clips = unsafe { engine_clips(engine) };
+            if let Ok(mut ui) = self.ui_state.lock() {
+                ui.status = status;
+                ui.clips = clips;
             }
             return;
         }
@@ -515,12 +543,13 @@ impl Daemon {
         }
         self.status_refreshed = true;
         self.status_refreshed_config_mtime = mtime;
-        let status = match self.config_path.as_deref() {
-            Some(path) => engine_status_from_config(path),
-            None => EngineStatus::default(),
+        let (status, clips) = match self.config_path.as_deref() {
+            Some(path) => engine_snapshot_from_config(path),
+            None => (Default::default(), Vec::new()),
         };
-        if let Ok(mut shared) = self.status.lock() {
-            *shared = status;
+        if let Ok(mut ui) = self.ui_state.lock() {
+            ui.status = status;
+            ui.clips = clips;
         }
     }
 
@@ -579,6 +608,7 @@ impl Daemon {
         };
         match outcome {
             Outcome::Playlist => {
+                self.fps_frames = self.fps_frames.saturating_add(1);
                 if presentation != Presentation::Playlist {
                     let label = self.output_label(&self.surfaces[index].output);
                     log_warn(&format!("showing the Wallpaper Playlist on {label}"));
@@ -737,6 +767,9 @@ impl Renderer {
             // Nothing to render; the poll retries engine creation on config change.
             return false;
         }
+        if unsafe { we_engine_has_frame(self.engine) } != 1 {
+            return false;
+        }
         if let Err(problem) = self.make_context_current() {
             self.report_failure(format!("cannot make the EGL context current: {problem}"));
             return false;
@@ -789,16 +822,14 @@ impl Renderer {
         true
     }
 
-    /// Calls into the engine without presenting anything. Its render entry
+    /// Calls into the engine without presenting anything. Its has-frame entry
     /// point is where an **Engine Configuration** change reloads the
     /// **Wallpaper Playlist**, so a stopped engine still needs this.
     fn pump_engine(&mut self) {
-        if self.engine.is_null() || self.make_context_current().is_err() {
+        if self.engine.is_null() {
             return;
         }
-        let (width, height) = (self.pixel_size.0 as i32, self.pixel_size.1 as i32);
-        // Ignored on purpose: the frame is not presented while transparent.
-        let _ = unsafe { we_engine_render_gl(self.engine, 0, gl::RGBA8 as i32, width, height) };
+        let _ = unsafe { we_engine_has_frame(self.engine) };
     }
 
     /// Logs a render failure once until the next frame is presented.

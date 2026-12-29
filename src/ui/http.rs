@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use tiny_http::{Header, Request, Response, Server};
 
 use super::SessionInfo;
-use super::embedded_ui::EMBEDDED_UI;
+use super::assets::{default_ui_dir, respond_index, respond_static, warn_if_ui_missing};
 use super::fs_browser::respond_fs;
+use super::media;
+use super::system::{self, CpuSampler};
 use crate::{EngineConfiguration, read_engine_configuration, write_engine_configuration};
 
 /// The live state shown in the **Engine Settings UI**.
@@ -19,9 +21,27 @@ pub struct EngineStatus {
     pub current_clip: Option<String>,
 }
 
+/// One playable **Wallpaper Clip** in the running **Wallpaper Playlist**.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipInfo {
+    pub index: usize,
+    pub name: String,
+    pub path: String,
+}
+
+/// The shared state the daemon publishes to the **Engine Settings UI**.
+#[derive(Clone, Debug, Default)]
+pub struct UiState {
+    pub status: EngineStatus,
+    pub clips: Vec<ClipInfo>,
+    pub fps: f64,
+}
+
 struct ServerState {
     config_path: PathBuf,
-    status: Arc<Mutex<EngineStatus>>,
+    ui: Arc<Mutex<UiState>>,
+    ui_dir: Option<PathBuf>,
+    sampler: Mutex<CpuSampler>,
 }
 
 /// A running **Engine Settings UI** server. Bind it, then call [`Self::spawn`]
@@ -36,11 +56,19 @@ pub struct SettingsServer {
 impl SettingsServer {
     /// Binds the server on `127.0.0.1:<port>` (`0` picks an ephemeral port) and
     /// generates a fresh per-session token.
-    pub fn bind(
+    pub fn bind(config_path: PathBuf, ui: Arc<Mutex<UiState>>, port: u16) -> Result<Self, String> {
+        Self::bind_with_ui_dir(config_path, ui, port, default_ui_dir())
+    }
+
+    /// Binds the server using an explicit **Engine Settings UI** build
+    /// directory (`None` forces the embedded fallback page).
+    pub fn bind_with_ui_dir(
         config_path: PathBuf,
-        status: Arc<Mutex<EngineStatus>>,
+        ui: Arc<Mutex<UiState>>,
         port: u16,
+        ui_dir: Option<PathBuf>,
     ) -> Result<Self, String> {
+        warn_if_ui_missing(ui_dir.as_deref());
         let server = Server::http(("127.0.0.1", port))
             .map_err(|err| format!("cannot bind the Engine Settings UI server: {err}"))?;
         let port = server
@@ -54,7 +82,9 @@ impl SettingsServer {
             session: SessionInfo { port, token },
             state: Arc::new(ServerState {
                 config_path,
-                status,
+                ui,
+                ui_dir,
+                sampler: Mutex::new(CpuSampler::default()),
             }),
             handle: Mutex::new(None),
         })
@@ -118,12 +148,16 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
     let params = parse_query(query);
     let method = request.method().as_str().to_string();
 
-    if path == "/" && method == "GET" {
-        let response = Response::from_string(EMBEDDED_UI).with_header(
-            Header::from_bytes("Content-Type", "text/html; charset=utf-8")
-                .expect("valid content-type"),
-        );
-        let _ = request.respond(response);
+    if path == "/" {
+        if method == "GET" || method == "HEAD" {
+            respond_index(request, state.ui_dir.as_deref());
+        } else {
+            respond_json(
+                request,
+                405,
+                &serde_json::json!({"error": "method not allowed"}),
+            );
+        }
         return;
     }
 
@@ -132,14 +166,55 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
         return;
     }
 
+    if let Some(index) = media_clip_index(path) {
+        if method != "GET" && method != "HEAD" {
+            respond_json(
+                request,
+                405,
+                &serde_json::json!({"error": "method not allowed"}),
+            );
+            return;
+        }
+        let clip_path = state
+            .ui
+            .lock()
+            .ok()
+            .and_then(|ui| ui.clips.get(index).map(|clip| clip.path.clone()));
+        match clip_path {
+            Some(clip_path) => media::respond_media(request, &clip_path),
+            None => respond_json(
+                request,
+                404,
+                &serde_json::json!({"error": "unknown Wallpaper Clip"}),
+            ),
+        }
+        return;
+    }
+
     match (method.as_str(), path) {
         ("GET", "/api/status") => {
             let status = state
-                .status
+                .ui
                 .lock()
-                .map(|status| status.clone())
+                .map(|ui| ui.status.clone())
                 .unwrap_or_default();
             respond_json(request, 200, &status);
+        }
+        ("GET", "/api/clips") => {
+            let clips = state
+                .ui
+                .lock()
+                .map(|ui| ui.clips.clone())
+                .unwrap_or_default();
+            respond_json(request, 200, &serde_json::json!({"clips": clips}));
+        }
+        ("GET", "/api/system") => {
+            let fps = state.ui.lock().map(|ui| ui.fps).unwrap_or(0.0);
+            let info = match state.sampler.lock() {
+                Ok(mut sampler) => system::collect(fps, &mut sampler),
+                Err(_) => system::collect(fps, &mut CpuSampler::default()),
+            };
+            respond_json(request, 200, &info);
         }
         ("GET", "/api/config") => {
             let config = read_engine_configuration(&state.config_path);
@@ -177,11 +252,26 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
             }
         }
         ("GET", "/api/fs") => respond_fs(request, &params),
-        _ => respond_json(request, 404, &serde_json::json!({"error": "not found"})),
+        _ => {
+            if (method == "GET" || method == "HEAD") && !path.starts_with("/api/") {
+                respond_static(request, state.ui_dir.as_deref(), path);
+            } else {
+                respond_json(request, 404, &serde_json::json!({"error": "not found"}));
+            }
+        }
     }
 }
 
 const MAX_CONFIG_BODY: usize = 64 * 1024;
+
+fn media_clip_index(path: &str) -> Option<usize> {
+    let rest = path.strip_prefix("/api/clips/")?;
+    let index = rest.strip_suffix("/media")?;
+    if index.is_empty() || index.contains('/') {
+        return None;
+    }
+    index.parse::<usize>().ok()
+}
 
 fn authorized(params: &[(String, String)], token: &str) -> bool {
     params

@@ -201,14 +201,20 @@ fn left_edge_brightness(buffer: &[u8]) -> u32 {
 #[test]
 fn sorted_playlist_cycles_gaplessly_and_skips_bad_files() {
     let _guard = ENGINE_LOCK.lock().unwrap();
-    let config = write_config("sorted.conf", &clip_dir_line("sorted"));
+    let config = write_config(
+        "sorted.conf",
+        &format!("{}change_frequency=2\n", clip_dir_line("sorted")),
+    );
     let engine = create_from_config(&config);
     assert!(!engine.is_null(), "valid Clip Folder should initialize");
 
-    // Three clips of FRAME_COUNT frames each, three full cycles.
+    // Three clips in three cycles with a 2 second Change Frequency: each
+    // 0.5 second clip must loop past its natural end before the slot advances.
     let mut runs: Vec<(&str, usize)> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while (runs.len() < 9 || runs[8].1 < FRAME_COUNT as usize) && Instant::now() < deadline {
+    // Wait for a 10th run to begin so the 9th run is complete and has a known
+    // frame count, then assert the first 9 runs.
+    let deadline = Instant::now() + Duration::from_secs(35);
+    while runs.len() < 10 && Instant::now() < deadline {
         let frame = render_next_frame(engine);
         assert!(
             brightness(&frame) >= 10,
@@ -223,7 +229,15 @@ fn sorted_playlist_cycles_gaplessly_and_skips_bad_files() {
             runs.push((kind, 1));
         }
     }
+    let current_clip = unsafe { engine_status(engine) }.current_clip;
     unsafe { we_engine_destroy(engine) };
+    assert!(
+        current_clip
+            .as_deref()
+            .is_some_and(|path| !path.starts_with("edl://") && path.ends_with(".mp4")),
+        "Engine Status should report one Wallpaper Clip path, got {current_clip:?}"
+    );
+    runs.truncate(9);
 
     let expected = [
         "gray", "red", "blue", "gray", "red", "blue", "gray", "red", "blue",
@@ -233,8 +247,15 @@ fn sorted_playlist_cycles_gaplessly_and_skips_bad_files() {
         assert_eq!(*kind, expected_kind, "wrong clip at run {index}");
         // mpv can drop a frame on VO init or briefly hold one at a demuxer
         // switch under headless software rendering; larger gaps are failures.
+        // Headless mpv renders below the nominal 30 fps under software GL, so assert
+        // that each clip clearly outlived its natural FRAME_COUNT and stayed
+        // within a reasonable bound rather than pinning an exact wall-clock count.
         assert!(
-            (FRAME_COUNT as usize - 2..=FRAME_COUNT as usize + 2).contains(count),
+            *count > FRAME_COUNT as usize + 2,
+            "slot did not loop the Wallpaper Clip before advancing in run {index}: {count}"
+        );
+        assert!(
+            *count <= FRAME_COUNT as usize * 5,
             "stalled or dropped frames in run {index}: {count}"
         );
     }
@@ -359,7 +380,14 @@ fn reloading_picks_up_config_changes() {
     assert_eq!(unsafe { we_engine_is_muted(engine) }, 1);
     unsafe { we_engine_destroy(engine) };
 
-    fs::write(&config, format!("{}mute=false\n", clip_dir_line("sorted"))).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "{}mute=false\nchange_frequency=1\n",
+            clip_dir_line("sorted")
+        ),
+    )
+    .unwrap();
     let engine = create_from_config(&config);
     assert!(!engine.is_null());
     assert_eq!(unsafe { we_engine_is_muted(engine) }, 0);
@@ -517,7 +545,11 @@ fn live_reload_applies_config_changes_without_restart() {
     );
 
     thread::sleep(Duration::from_millis(50));
-    fs::write(&config, clip_dir_line("sorted")).unwrap();
+    fs::write(
+        &config,
+        format!("{}change_frequency=1\n", clip_dir_line("sorted")),
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut saw_red = false;
     while !saw_red && Instant::now() < deadline {
@@ -548,7 +580,11 @@ fn live_reload_applies_config_changes_without_restart() {
 
     // And a later reload to a playable folder resumes it.
     thread::sleep(Duration::from_millis(50));
-    fs::write(&config, clip_dir_line("sorted")).unwrap();
+    fs::write(
+        &config,
+        format!("{}change_frequency=1\n", clip_dir_line("sorted")),
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut resumed = false;
     while !resumed && Instant::now() < deadline {
