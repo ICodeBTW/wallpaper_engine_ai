@@ -8,11 +8,16 @@ UNIT_DIR="${HOME}/.config/systemd/user"
 UNIT_FILE="${UNIT_DIR}/wallpaper-engine.service"
 APPLICATION_DIR="${HOME}/.local/share/applications"
 DESKTOP_FILE="${APPLICATION_DIR}/wallpaper-engine-ui.desktop"
+UI_DIR="${HOME}/.local/share/wallpaper_engine/ui"
 
+"${ROOT}/scripts/build-ui.sh"
 cargo build --release --manifest-path "${ROOT}/Cargo.toml"
 
 mkdir -p "${BIN_DIR}" "${UNIT_DIR}" "${APPLICATION_DIR}"
 install -m 755 "${ROOT}/target/release/wallpaper-engine" "${BIN_FILE}"
+rm -rf "${UI_DIR}"
+mkdir -p "${UI_DIR}"
+cp -R "${ROOT}/web/dist/." "${UI_DIR}/"
 
 cat > "${UNIT_FILE}" <<EOF
 [Unit]
@@ -34,7 +39,7 @@ cat > "${DESKTOP_FILE}" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Wallpaper Engine Settings
-Comment=Configure the Wallpaper Engine and view Engine Status
+Comment=Configure the Wallpaper Engine and view Engine Status, Live Preview, and System Info
 Exec=${BIN_FILE} ui
 Icon=video-x-generic
 Terminal=false
@@ -56,6 +61,7 @@ fi
 
 echo "Installed wallpaper-engine user-locally:"
 echo "  ${BIN_FILE}"
+echo "  ${UI_DIR}"
 echo "  ${UNIT_FILE}"
 echo "  ${DESKTOP_FILE}"
 echo "Configure the Engine Configuration in ~/.config/wallpaper_engine/config or with 'wallpaper-engine ui'."

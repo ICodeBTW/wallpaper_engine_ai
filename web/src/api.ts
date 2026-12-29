@@ -1,0 +1,74 @@
+export type FitMode = 'cover';
+
+export interface EngineConfiguration {
+  clip_dir: string | null;
+  mute: boolean;
+  fit_mode: FitMode;
+  change_frequency: number;
+}
+
+export interface EngineStatus {
+  playable_clip_count: number;
+  skipped_files: string[];
+  current_clip: string | null;
+}
+
+export interface ClipInfo {
+  index: number;
+  name: string;
+  path: string;
+}
+
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+}
+
+export interface DirectoryListing {
+  path: string;
+  parent: string | null;
+  directories: DirectoryEntry[];
+}
+
+export interface SystemInfo {
+  host: {
+    distro: string;
+    kernel: string;
+    arch: string;
+  };
+  session: {
+    desktop: string;
+    compositor: string;
+    surface_layer: string;
+    has_drawback: boolean;
+    note: string;
+  };
+  performance: {
+    fps: number;
+    cpu_percent: number;
+    rss_bytes: number;
+    threads: number;
+  };
+}
+
+export const token = new URLSearchParams(window.location.search).get('token') ?? '';
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const url = new URL(path, window.location.origin);
+  url.searchParams.set('token', token);
+  const response = await fetch(url, init);
+  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    const error = typeof data.error === 'string' ? data.error : `HTTP ${response.status}`;
+    throw new Error(error);
+  }
+  return data as T;
+}
+
+export function mediaUrl(index: number): string {
+  return `/api/clips/${index}/media?token=${encodeURIComponent(token)}`;
+}
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
