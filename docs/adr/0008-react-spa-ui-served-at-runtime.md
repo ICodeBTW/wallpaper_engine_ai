@@ -1,0 +1,7 @@
+# React SPA for Engine Settings UI served at runtime
+
+The **Engine Settings UI** is a React single-page app built with Vite 8 (Rolldown/Oxc), TypeScript, Tailwind CSS v4 (Oxide), and Motion, following the Cursor desktop aesthetic. The daemon serves the Vite `dist/` directory from a user-local directory at runtime instead of embedding it in the Rust binary; this keeps `cargo build` and `cargo test` independent of Node and avoids generated assets in git, at the cost of `scripts/install.sh` installing the built UI alongside the binary.
+
+**Considered Options**: committing a single inlined `dist/index.html` embedded via `include_str!` (rejected: generated artifact in git and stale-build risk); a `build.rs` that runs Vite before compiling Rust (rejected: adds a Node requirement to every source build); embedding via a Rust web bundler such as Rspack (rejected: webpack compatibility is irrelevant for a greenfield app and Vite 8 already uses Rust-based Rolldown/Oxc); serving `dist/` at runtime (chosen).
+
+**Consequences**: `scripts/install.sh` builds the frontend and installs `dist/` beside the binary; Rust tests remain Node-free; production keeps the same-origin localhost server and `?token=` API authentication, while development uses Vite's dev server with an `/api` proxy. If the installed `index.html` is missing, the daemon logs an error and serves the embedded simple fallback **Engine Settings UI** with a visible notice that the UI build failed.

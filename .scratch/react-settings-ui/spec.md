@@ -1,0 +1,111 @@
+Status: ready-for-agent
+
+## Problem Statement
+
+The **Engine Settings UI** is currently a single embedded HTML page with inline JavaScript styled like a plain document. The user wants a cleaner single-page web app with fluid Tailwind CSS animations and a Cursor desktop-inspired dark aesthetic, while keeping complexity minimal. They also want a small monitor-styled **Live Preview** of the applied **Wallpaper Clip**, a **System Info** panel showing host, desktop environment compatibility notes, and live engine performance, and a **Change Frequency** setting so a **Wallpaper Clip** can loop for a configured slot (for example one hour) before the **Wallpaper Playlist** advances to the next clip.
+
+## Solution
+
+Replace the embedded page with a React single-page app built by Vite 8 (Rolldown/Oxc), TypeScript, Tailwind CSS v4 (Oxide), and Motion. The daemon serves the built app from `~/.local/share/wallpaper_engine/ui` (overridable with `WALLPAPER_ENGINE_UI_DIR`) and falls back to the existing embedded page with a clear build-failure notice when the React build is missing. The React app keeps full parity with the current configuration form and **Engine Status**, adds a monitor-styled **Live Preview** that follows the currently applied **Wallpaper Clip**, adds a **System Info** panel with host/session/compatibility/performance details, and adds the **Change Frequency** control. The engine gains per-clip **Change Frequency** time slots while preserving **Seamless Loop** within each slot. Rust builds and tests stay Node-free; frontend build and typecheck are added to the check and install scripts.
+
+## User Stories
+
+1. As a user, I want a cleaner React single-page **Engine Settings UI**, so that configuring the engine and checking its state feels like a modern desktop app.
+2. As a user, I want a Cursor desktop-inspired dark aesthetic with restrained typography, low-contrast borders, subtle depth, and local fonts, so that the UI feels crisp without requiring network fonts.
+3. As a user, I want fluid Tailwind CSS and Motion transitions for card entry, the folder browser, the save state, and the mute toggle, so that the UI feels responsive and polished.
+4. As a user who prefers reduced motion, I want transforms and spring animations disabled when `prefers-reduced-motion: reduce` is set, so that the UI remains comfortable to use.
+5. As a user, I want the same **Engine Configuration** controls as before (Clip Folder input and folder browser, Mute, Fit Mode, Save feedback), so that no existing capability is lost in the redesign.
+6. As a user, I want the folder browser to expand inline beneath the Clip Folder field, so that selecting a directory stays simple and does not need a modal focus trap.
+7. As a user, I want folder browsing to show directories only and return the selected path to the Clip Folder field, so that I cannot accidentally pick a file.
+8. As a user, I want a **Live Preview** rendered inside a small monitor-styled frame with a bezel, stand, and power light, so that the preview clearly reads as the applied desktop background.
+9. As a user, I want the **Live Preview** to play the currently applied **Wallpaper Clip** muted and cropped with Cover Fit, so that it mirrors what the engine applies to the **Desktop Layer**.
+10. As a user with multiple **Wallpaper Clips**, I want the **Live Preview** to advance automatically when the applied clip changes, so that it acts as a slideshow following the **Wallpaper Playlist**.
+11. As a user with one **Wallpaper Clip**, I want the **Live Preview** to loop that clip continuously, so that the preview is always live.
+12. As a user, I want the **Live Preview** to show a clear placeholder when no **Wallpaper Clip** is playing or the browser cannot play the file, so that the preview never shows a broken video element.
+13. As a user, I want a **System Info** panel showing the operating system/distro, kernel, architecture, desktop environment, and compositor, so that I know what session the daemon is running in.
+14. As a user on KDE Plasma, I want a visible warning that KWin stacks the Background layer under Plasma's desktop window and the engine uses the Bottom layer while covering desktop icons, so that I understand the Plasma drawback.
+15. As a user on wlroots compositors such as Hyprland and Sway, I want a note that the Background layer renders behind desktop icons and windows, so that I know the expected behavior.
+16. As a user on GNOME/Mutter, I want a clear unsupported note explaining layer-shell is unavailable, so that I understand why the daemon cannot present a Background Surface there.
+17. As a user, I want live engine performance figures in **System Info** (render FPS, daemon CPU percentage, resident memory, thread count), so that I can see the running cost of the wallpaper.
+18. As a user, I want the **System Info** panel to poll independently via a separate token-gated endpoint, so that **Engine Status** keeps its existing meaning.
+19. As a user, I want a **Change Frequency** setting in the **Engine Configuration**, stored as whole seconds with a default of 3600 (one hour), so that I can control how long each **Wallpaper Clip** stays on the **Desktop Layer**.
+20. As a user, I want a styled presets select for **Change Frequency** (1 minute through 24 hours), so that common durations are quick to choose.
+21. As a user who hand-edited a custom **Change Frequency**, I want the UI to preserve and display a custom option rather than losing it, so that manual config values are not destroyed.
+22. As a user with multiple playable **Wallpaper Clips**, I want each clip to occupy its own time slot of `change_frequency` seconds and then advance to the next clip, wrapping after the last clip, so that the **Wallpaper Playlist** rotates on a predictable schedule.
+23. As a user with a **Wallpaper Clip** shorter than its **Change Frequency** slot, I want that clip to loop seamlessly for the rest of the slot before advancing, so that there is no blank frame or jump inside the slot.
+24. As a user with a **Wallpaper Clip** longer than its **Change Frequency** slot, I want the engine to switch to the next clip at the slot deadline, so that the **Change Frequency** is respected even for long clips.
+25. As a user with only one playable **Wallpaper Clip**, I want it to loop continuously without reloading at the **Change Frequency** boundary, so that a single clip never glitches.
+26. As a user, I want **Engine Status** `current_clip` to report the actual active **Wallpaper Clip** path rather than a merged `edl://` timeline string, so that the UI and API show one meaningful clip.
+27. As a user, I want a frequency-only **Engine Configuration** change to keep the current clip playing and reset its slot deadline to now plus the new **Change Frequency**, so that changing the frequency does not glitch playback.
+28. As a user, I want changing the resolved **Wallpaper Playlist** (clip list changed) to restart playback at the first clip with a fresh slot, so that the new playlist begins predictably.
+29. As a user, I want **Change Frequency** changes picked up live by the running engine, so that I do not need to restart the daemon.
+30. As a user, I want the React app served at runtime from `~/.local/share/wallpaper_engine/ui`, so that Cargo builds and tests stay free of Node and generated assets are not committed.
+31. As a developer, I want `WALLPAPER_ENGINE_UI_DIR` to override the installed UI directory, so that tests and local development can point at a temporary build.
+32. As a user, I want a missing React build to fall back to the embedded simple **Engine Settings UI** with a clear banner stating the UI build failed, so that configuration and status remain usable.
+33. As a user, I want a startup warning when the React build is missing, so that the failure is visible in logs as well as in the browser.
+34. As a user, I want `/` to return the fallback page with a `503` status when the build is missing and static assets to return `404` when absent, so that build failures are explicit.
+35. As a developer, I want static UI files (index and hashed assets) served without a session token, while all `/api/*` endpoints require the existing token, so that the SPA loads cleanly and local API security is unchanged.
+36. As a developer, I want only `GET`/`HEAD` served for UI files, path traversal rejected, correct MIME types, `no-store` for `index.html`, and immutable caching for hashed assets, so that serving the SPA is safe and efficient.
+37. As a developer, I want Vite's dev server to proxy `/api` to the daemon port from `WALLPAPER_ENGINE_PORT` (default 8765), so that frontend development works with live API and media responses.
+38. As a developer, I want the token read from the browser URL and forwarded to API and media URLs, so that production and dev both authenticate without new auth mechanisms.
+39. As a developer, I want a single-file production build under `web/dist` from `scripts/build-ui.sh`, with `scripts/install.sh` building and copying it to the UI directory, so that installs include the React UI.
+40. As a developer, I want `scripts/check.sh` to build the frontend and run its TypeScript typecheck before the Rust checks, so that frontend regressions are caught by the standard check command.
+41. As a developer, I want the frontend dependencies lockfile committed and `node_modules`/`dist` ignored, so that installs are reproducible and generated output stays out of git.
+42. As a developer, I want token-gated `GET /api/clips` returning playable **Wallpaper Clip** metadata (index, name, path), so that the **Live Preview** can map the current clip to a media URL.
+43. As a developer, I want token-gated `GET /api/clips/{index}/media` streaming only probed playable clips with `Accept-Ranges`, `206 Partial Content`, `Content-Range`, correct `Content-Type`, and `416` for unsatisfiable ranges, so that the browser video element can buffer and seek safely.
+44. As a developer, I want token-gated `GET /api/system` returning host, session, surface layer, drawback flag/note, and performance fields, so that the **System Info** panel is testable independently.
+45. As a developer, I want the engine to probe and store each playable **Wallpaper Clip** duration during the existing probe pass, so that slot repeat counts can cover the **Change Frequency**.
+46. As a developer, I want slot repeat counts computed from clip duration and **Change Frequency** and capped to a sane maximum, so that short clips can loop seamlessly for long slots without unbounded playlist entries.
+47. As a developer, I want **Change Frequency** parsed, validated, defaulted, and written in the config/API boundary with `change_frequency` as whole seconds >= 1, so that invalid values are rejected or safely defaulted.
+48. As a developer, I want existing HTTP, playlist, and seamless-loop integration tests to keep passing and new tests to cover fallback/static serving, clips/media Range requests, system info, Change Frequency config and slot behaviour, so that behavior is verified without a display.
+49. As a developer, I want the glossary and ADRs updated for **Live Preview**, **System Info**, **Change Frequency**, runtime SPA delivery, and browser-streamed media, so that the domain vocabulary and decisions stay accurate.
+
+## Implementation Decisions
+
+- The **Engine Settings UI** is a React 19 + TypeScript single-page app built with Vite 8 (Rolldown/Oxc), Tailwind CSS v4 (`@tailwindcss/vite` + Oxide), and Motion (ADR-0008).
+- The production build is served at runtime from `$HOME/.local/share/wallpaper_engine/ui` with `WALLPAPER_ENGINE_UI_DIR` override; `web` build output and dependencies are gitignored; `scripts/build-ui.sh` runs `npm ci` when `node_modules` is missing then `npm run build`; `install.sh` builds and copies the build; `check.sh` builds and typechecks the frontend before the Rust checks.
+- Missing `index.html` serves the embedded simple fallback **Engine Settings UI** with a visible build-failure banner and HTTP `503`; a startup warning names the missing directory and build command; missing static assets return `404`.
+- Static UI routes are served without a token for `GET`/`HEAD`; `/api/*` remains token-gated with the existing `?token=`. Path traversal components, encoded or not, are rejected. `index.html` uses `Cache-Control: no-store`; hashed files under `assets/` use one-year immutable caching; file types map to appropriate MIME types.
+- The UI directory, static serving, fallback, and new endpoints live in the existing local web-UI context; the existing `tiny_http` server remains the transport. The server receives a shared `UiState` carrying **Engine Status**, playable clip metadata, and measured render FPS.
+- **Engine Configuration** gains `change_frequency: u64` seconds, default `3600`, serde-defaulted for older clients, must be at least `1` on write, and is written as a plain `key=value` line. Invalid/missing values in a hand-edited file log a warning and default to `3600`.
+- The engine's **Wallpaper Playlist** scheduling uses per-clip slots (ADR-0010). Each playable **Wallpaper Clip** has a probed duration (with a short grace wait, defaulting to zero if unavailable). With multiple plays, slot repeat count = `ceil(change_frequency / duration) + 1`, clamped to a maximum of 10,000 repeated entries, using the existing merged repeated entries for a **Seamless Loop**; a single playable clip uses the existing 1,000-repeat merged loop and has no slot deadline. At deadline, the engine loads the next clip (wrapping) and sets a fresh deadline. If the clip is longer than the slot, one repeat suffices and the deadline still switches mid-clip.
+- The engine tracks the active slot index and `current_clip` reports that slot's **Wallpaper Clip** path directly (with an EDL first-path fallback only if needed), eliminating giant merged `edl://` status values.
+- Live reload rules: **Mute**, **Fit Mode**, and **Change Frequency** changes do not restart playback; a frequency-only change updates the frequency and resets the slot deadline to now plus the new frequency for the current clip; a resolved playlist change restarts at slot 0 with a fresh deadline; stopping when no playable clips remain keeps the existing transparent behaviour.
+- **Live Preview** mechanism decision (ADR-0009): the daemon streams **Wallpaper Clip** files to the browser; a React muted looping `<video playsInline>` renders them with `object-fit: cover`. This is a separate browser decode and is not pixel-synced with the **Background Surface**. Server-side frame capture/MJPEG is rejected as too expensive and coupled; static thumbnails are rejected as not live.
+- The preview follows `Engine Status.current_clip`: it maps the normalized current path to a playable clip index via `/api/clips` and switches when the applied clip changes, naturally acting as a slideshow for multiple clips. A monitor-styled frame (rounded bezel, screen, chin with power LED, stand/base) wraps the screen; the user explicitly requested a small computer-looking screen.
+- Preview media endpoints: `GET /api/clips` returns `{ "clips": [{ "index", "name", "path" }] }`; `GET /api/clips/{index}/media` opens only the path at the requested probed playlist index, supports single byte ranges (full `200`, valid range `206`, unsatisfiable `416` with `Content-Range: bytes */length`), sends `Accept-Ranges: bytes`, correct media `Content-Type`, and `no-store`.
+- **System Info** endpoint: token-gated `GET /api/system` returns:
+  - `host`: distro pretty name from `/etc/os-release` (fallback OS), kernel release from `/proc/sys/kernel/osrelease`, architecture (`std::env::consts::ARCH`);
+  - `session`: desktop and compositor detection from environment (`KDE_FULL_SESSION`/`XDG_CURRENT_DESKTOP`, `HYPRLAND_INSTANCE_SIGNATURE`, `SWAYSOCK`, GNOME/Mutter), surface layer name (`Bottom` on Plasma, `Background` otherwise, `Unsupported` on Mutter), `has_drawback` boolean, and a compatibility note explaining Plasma icons covered / wlroots background behind icons/windows / GNOME unsupported;
+  - `performance`: `fps` from daemon-presented frame counter over roughly one second, `cpu_percent` from `/proc/self/stat` delta between requests, `rss_bytes` from `/proc/self/status` `VmRSS`, and `threads` from `/proc/self/status`.
+  - No external commands such as `nvidia-smi`, no GPU/driver details.
+- React app visual/UX decisions: Cursor desktop dark aesthetic; local/system fonts and monospace for paths; single-screen dashboard with no router and no state-management library; two-column card grid on desktop, stacked on narrow screens; configuration card (Clip Folder + Browse button + inline collapsible folder browser, Fit Mode select, Change Frequency presets select with custom preservation, Mute switch, Save Changes with animated saved/error feedback); Live Preview card with monitor mockup and "Now showing" caption; Engine Status card with playable count, skipped file chips, current clip path; System Info card with host/session rows, surface layer badge, drawback/neutral note, and FPS/CPU/Memory/Threads tiles.
+- Motion scope: staggered card fade/rise on load, spring height/opacity for folder browser, crossfade when preview clip changes, animated save feedback and mute knob, short hover/press transitions; no looping decorative animation; reduced-motion disables transforms/springs.
+- API and auth: existing `/api/status`, `/api/config`, `/api/fs` contracts preserved; existing token query auth on all `/api/*`; `/api/clips`, `/api/clips/{index}/media`, `/api/system` require the token; static UI files do not. Existing fallback HTML still uses the same API; it posts config without `change_frequency` and relies on serde default.
+- Dev workflow: Vite dev server proxies `/api` to `127.0.0.1:${WALLPAPER_ENGINE_PORT || 8765}`; browser URL carries `?token=...` for dev; production uses same-origin daemon server. No CORS changes.
+- Scripts and docs: add `scripts/build-ui.sh`, update `scripts/install.sh`, `scripts/check.sh`, `scripts/uninstall.sh`, `scripts/verify.sh`, `.gitignore`, `docs/agents/build.md`, and `README.md` to describe the React UI, runtime UI directory, build steps, new endpoints, and Change Frequency.
+- Domain docs: `GLOSSARY.md` adds **Live Preview**, **System Info**, and **Change Frequency**, and expands **Engine Settings UI**, **Engine Configuration**, and **Engine Status** wording as needed; ADR-0008 records runtime SPA delivery/fallback, ADR-0009 records browser-streamed Live Preview, ADR-0010 records Change Frequency time slots.
+
+## Testing Decisions
+
+- Test seams are the existing high seams: the token-gated HTTP server on an ephemeral port (`SettingsServer::bind_with_ui_dir`), the headless engine C ABI (`we_engine_create_from_config` and render/status calls), and the frontend typecheck + Vite production build command. No new test harness or browser automation is introduced.
+- Good tests assert external behavior, not implementation details: HTTP status/body/selected headers, decoded JSON contracts, rendered frame colors/counts, and whether playback/probing behaves per the **Change Frequency** slots.
+- HTTP tests (`tests/settings_ui.rs`): fallback UI served with `503` and build-failure banner/markers when no UI dir; installed SPA `index.html` and static assets served with `200`, correct content types and cache headers; missing assets and traversal paths `404`; existing token/config/fs/status tests remain green; config round-trip includes `change_frequency` and rejects `0`; clips listing and Range media requests (`200`, `206` with body/Content-Range, `404` unknown index); `/api/system` schema and token enforcement.
+- Engine/playlist tests (`tests/playlist.rs`, `tests/seamless_loop.rs`): existing seamless loop/single-clip tests remain green; a multi-clip playlist with a short `change_frequency` advances through sorted clips in order, skips corrupt/unsupported files, and keeps no blank frames; reload tests that expect cycling set `change_frequency=1`; verify `current_clip` reports a real clip path (not `edl://`) where applicable; config parsing validation/defaults and live frequency changes covered where practical.
+- Frontend verification is via `npm --prefix web run typecheck` and `npm --prefix web run build` (called by `scripts/check.sh`), plus manual live verification against the daemon for the browser UI, monitor preview, and System Info panel.
+- Full project verification is `scripts/check.sh`.
+
+## Out of Scope
+
+- New authentication or CORS changes; per-user accounts; HTTPS; exposing the server beyond `127.0.0.1`.
+- Server-side frame capture, WebRTC/MJPEG streaming, or pixel-synced mirroring of the **Background Surface**; the **Live Preview** is browser-decoded clip playback.
+- A native desktop UI, router, global state library, SSR, tests in a browser runner, or replacing the simple fallback HTML content beyond adding the build-failure banner.
+- GPU/driver telemetry, shelling out to `nvidia-smi`, historical charts, or persistent performance metrics.
+- Changes to GNOME/Mutter support or attempts to make KWin stack the Background layer above Plasma's desktop window.
+- Reworking the earlier uncommitted branch fixes (Plasma Bottom layer selection, GL vertical flip correction, release profile and mpv option/memory optimizations) that are already in the working tree before this spec; they are included in the branch but not designed here.
+
+## Further Notes
+
+- Follow the repo's glossary vocabulary in UI copy, docs, specs, and tests (for example **Wallpaper Clip**, **Wallpaper Playlist**, **Clip Folder**, **Fit Mode**, **Cover Fit**, **Mute**, **Engine Configuration**, **Engine Status**, **Live Preview**, **System Info**, **Change Frequency**).
+- `docs/agents/triage-labels.md` maps `ready-for-agent` to the repo's label string; specs live under `.scratch/<feature-slug>/spec.md` per `docs/agents/issue-tracker.md`.
+- Implementation phases: backend (engine/config/API/static/media/system/Rust tests) then frontend + scripts + docs, each committed and reviewed with the two-axis code review before moving on.
