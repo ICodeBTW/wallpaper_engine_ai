@@ -72,19 +72,21 @@ The **Engine Configuration** lives at `~/.config/wallpaper_engine/config` as pla
 
 ```ini
 clip_dir=~/Videos/clips
+clip=beach.mp4
 mute=true
 fit_mode=cover
 change_frequency=3600
 ```
 
 - `clip_dir` (required for playback): path to the **Clip Folder**. A leading `~/` expands to `$HOME`; otherwise use an absolute path.
+- `clip` (optional): the **Selected Clip** — a filename inside the **Clip Folder** to play on its own instead of the whole folder. Omit it or leave it empty to play every **Wallpaper Clip** in the **Clip Folder**. If the named file is missing from the **Clip Folder** or is not playable, the **Background Surface** stays transparent and a log line explains why.
 - `mute` (optional, default `true`): set to `false` to opt into clip audio.
 - `fit_mode` (optional, default `cover`): the **Fit Mode**. `cover` is **Cover Fit** — the **Wallpaper Clip** fills the **Desktop Layer** completely and overflow is cropped rather than leaving empty bars. An unknown value is logged and falls back to `cover`.
 - `change_frequency` (optional, default `3600`, whole seconds >= 1): the **Change Frequency**. With multiple playable **Wallpaper Clips**, each clip occupies its slot for this long before the **Wallpaper Playlist** advances and wraps; a clip shorter than its slot loops seamlessly until the deadline, and a clip longer than its slot switches at the deadline. A single playable clip loops continuously and ignores the slot timer. An invalid value is logged and falls back to `3600`.
 
 Blank lines and `#` comments are ignored; malformed lines and unknown keys are logged and skipped. Common clip extensions are accepted (`.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`, and others). **Wallpaper Clips** play in sorted filename order; a one-file **Clip Folder** loops that clip seamlessly forever. Corrupt or unsupported files are skipped with a log line. If the config, `clip_dir`, or all clips are missing or unplayable, the **Background Surface** stays transparent so the compositor's own background shows through.
 
-A running daemon polls the **Engine Configuration** mtime about every 500 ms and applies **Clip Folder**, **Mute**, **Fit Mode**, and **Change Frequency** changes live without a restart. A **Mute**, **Fit Mode**, or **Change Frequency** edit keeps playback uninterrupted; a **Change Frequency** change resets the current slot deadline to now plus the new **Change Frequency** (reloading the current clip when its merged repeats would not cover the longer slot). A changed clip list restarts the **Wallpaper Playlist** at the first clip with a fresh slot.
+A running daemon polls the **Engine Configuration** mtime about every 500 ms and applies **Clip Folder**, **Selected Clip**, **Mute**, **Fit Mode**, and **Change Frequency** changes live without a restart. A **Mute**, **Fit Mode**, or **Change Frequency** edit keeps playback uninterrupted; a **Change Frequency** change resets the current slot deadline to now plus the new **Change Frequency** (reloading the current clip when its merged repeats would not cover the longer slot). A changed clip list restarts the **Wallpaper Playlist** at the first clip with a fresh slot.
 
 ## Engine Settings UI
 
@@ -102,12 +104,12 @@ The daemon serves the SPA and a JSON API on `127.0.0.1:8765` (`WALLPAPER_ENGINE_
 
 The UI provides:
 
-- **Engine Configuration**: a **Clip Folder** text field plus an inline collapsible directory browser that lists directories only, a **Mute** switch, a **Fit Mode** dropdown (`cover`), a **Change Frequency** presets dropdown (preserving custom values), and Save feedback.
+- **Engine Configuration**: a **Clip Folder** text field plus an inline collapsible directory browser that lists directories only, a **Selected Clip** dropdown listing candidates from the **Clip Folder** (or All clips), a **Mute** switch, a **Fit Mode** dropdown (`cover`), a **Change Frequency** presets dropdown (preserving custom values), and Save feedback.
 - **Live Preview**: a small monitor-styled frame that plays the applied **Wallpaper Clip** muted and cropped with **Cover Fit**, following **Engine Status** `current_clip` and advancing with the **Wallpaper Playlist** (a one-clip **Clip Folder** loops continuously).
 - **Engine Status**: playable clip count, skipped files, and the current **Wallpaper Clip** path.
 - **System Info**: host operating system, kernel, architecture, desktop environment/compositor, a **Desktop Layer** compatibility/drawback note (for example Plasma's Bottom layer covering desktop icons, or wlroots' Background Surface behind icons and windows), and live engine performance (FPS, CPU %, memory, threads).
 
-Saving writes the **Engine Configuration** atomically and the running daemon picks up the change live. The API endpoints are `GET /` (SPA or fallback), `GET /api/status`, `GET /api/config`, `POST /api/config`, `GET /api/fs?path=...`, `GET /api/clips`, `GET /api/clips/{index}/media` (Range-capable stream of one playable **Wallpaper Clip**), and `GET /api/system`. Static UI files are public; all `/api/*` endpoints require the token.
+Saving writes the **Engine Configuration** atomically and the running daemon picks up the change live. The API endpoints are `GET /` (SPA or fallback), `GET /api/status`, `GET /api/config`, `POST /api/config`, `GET /api/fs?path=...`, `GET /api/clip-folder?path=...`, `GET /api/clips`, `GET /api/clips/{index}/media` (Range-capable stream of one playable **Wallpaper Clip**), and `GET /api/system`. Static UI files are public; all `/api/*` endpoints require the token.
 
 For frontend development:
 

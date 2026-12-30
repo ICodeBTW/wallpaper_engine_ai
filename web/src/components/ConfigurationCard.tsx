@@ -28,6 +28,9 @@ function formatFrequency(seconds: number): string {
 interface ConfigurationCardProps {
   clipDir: string;
   onClipDirChange: (value: string) => void;
+  selectedClip: string;
+  onSelectedClipChange: (value: string) => void;
+  folderClips: string[];
   mute: boolean;
   onMuteChange: (value: boolean) => void;
   fitMode: FitMode;
@@ -41,6 +44,9 @@ interface ConfigurationCardProps {
 export function ConfigurationCard({
   clipDir,
   onClipDirChange,
+  selectedClip,
+  onSelectedClipChange,
+  folderClips,
   mute,
   onMuteChange,
   fitMode,
@@ -52,6 +58,11 @@ export function ConfigurationCard({
 }: ConfigurationCardProps) {
   const reduceMotion = useReducedMotion();
   const [browserOpen, setBrowserOpen] = useState(false);
+
+  const clipOptions =
+    selectedClip && !folderClips.includes(selectedClip)
+      ? [...folderClips, selectedClip]
+      : folderClips;
 
   const frequencyOptions = [...FREQUENCY_PRESETS];
   if (!frequencyOptions.some((option) => option.value === changeFrequency)) {
@@ -101,7 +112,34 @@ export function ConfigurationCard({
             }}
           />
           <p className="mt-2 text-xs text-ink-500">
-            Every playable file in this folder joins the Wallpaper Playlist.
+            Every playable file in this folder joins the Wallpaper Playlist unless a Selected Clip
+            is chosen.
+          </p>
+        </div>
+
+        <div>
+          <label htmlFor="clip" className="mb-2 block text-sm font-medium text-ink-200">
+            Selected Clip
+          </label>
+          <div className="relative">
+            <select
+              id="clip"
+              name="clip"
+              value={selectedClip}
+              onChange={(event) => onSelectedClipChange(event.target.value)}
+              className={`${CONTROL} appearance-none pr-9`}
+            >
+              <option value="">All clips in the folder</option>
+              {clipOptions.map((clip) => (
+                <option key={clip} value={clip}>
+                  {clip}
+                </option>
+              ))}
+            </select>
+            <ChevronGlyph />
+          </div>
+          <p className="mt-2 text-xs text-ink-500">
+            Play only this Wallpaper Clip, or leave it on All clips to play the whole Clip Folder.
           </p>
         </div>
 

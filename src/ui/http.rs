@@ -12,7 +12,10 @@ use super::clip_stream;
 use super::fs_browser::respond_fs;
 use super::http_support::{header, percent_decode};
 use super::system::{self, CpuSampler};
-use crate::{EngineConfiguration, read_engine_configuration, write_engine_configuration};
+use crate::{
+    EngineConfiguration, clip_folder_candidates, expand_home, read_engine_configuration,
+    write_engine_configuration,
+};
 
 /// The live state shown in the **Engine Settings UI**.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -249,6 +252,18 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
             }
         }
         ("GET", "/api/fs") => respond_fs(request, &params),
+        ("GET", "/api/clip-folder") => {
+            let dir = params
+                .iter()
+                .find(|(name, _)| name == "path")
+                .map(|(_, value)| value.clone())
+                .or_else(|| read_engine_configuration(&state.config_path).clip_dir);
+            let clips = dir
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| clip_folder_candidates(&expand_home(&dir)))
+                .unwrap_or_default();
+            respond_json(request, 200, &serde_json::json!({"clips": clips}));
+        }
         _ => {
             if (method == "GET" || method == "HEAD") && !path.starts_with("/api/") {
                 respond_static(request, state.ui_dir.as_deref(), path);

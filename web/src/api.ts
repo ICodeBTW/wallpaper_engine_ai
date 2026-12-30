@@ -2,6 +2,7 @@ export type FitMode = 'cover';
 
 export interface EngineConfiguration {
   clip_dir: string | null;
+  clip: string | null;
   mute: boolean;
   fit_mode: FitMode;
   change_frequency: number;

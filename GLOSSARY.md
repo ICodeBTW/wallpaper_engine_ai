@@ -40,12 +40,16 @@ _Avoid_: playlist directory, media folder
 The ordered sequence of **Wallpaper Clips** drawn from the **Clip Folder** and played continuously on the **Desktop Layer**.
 _Avoid_: queue, rotation
 
+**Selected Clip**:
+A single **Wallpaper Clip** chosen from the **Clip Folder** to play instead of the whole **Clip Folder**.
+_Avoid_: chosen video, picked file, single clip mode
+
 **Mute**:
 Whether the **Wallpaper Clip** audio is silenced; muted by default.
 _Avoid_: volume, audio off
 
 **Engine Configuration**:
-The persisted settings the engine reads: **Clip Folder**, **Mute**, **Fit Mode**, and **Change Frequency**.
+The persisted settings the engine reads: **Clip Folder**, **Selected Clip**, **Mute**, **Fit Mode**, and **Change Frequency**.
 _Avoid_: settings file, preferences
 
 **Change Frequency**:
