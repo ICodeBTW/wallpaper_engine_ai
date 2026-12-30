@@ -1,3 +1,0 @@
-module org.badcannon.videowallpaper
-plugin videowallpaperplugin
-classname VideowallpaperPlugin

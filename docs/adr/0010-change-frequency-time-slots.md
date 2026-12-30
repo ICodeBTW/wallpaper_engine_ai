@@ -1,0 +1,7 @@
+# Change Frequency time slots in the engine
+
+The engine advances the **Wallpaper Playlist** on a **Change Frequency** time slot per **Wallpaper Clip** instead of preloading the whole playlist as one merged timeline, so a long clip can be cut at the slot deadline and a shorter clip can loop seamlessly until the slot ends; a single playable clip never reloads.
+
+**Considered Options**: one pre-merged repeated timeline for the whole **Wallpaper Playlist** (rejected: cannot switch a clip that is longer than the **Change Frequency** at the deadline and has no per-clip schedule); cutting by seeking the next playlist entry (rejected: breaks the **Seamless Loop** by dropping the first frame, see ADR-0002); per-clip slots with merged repeats of the current clip (chosen).
+
+**Consequences**: the engine tracks the active slot index and deadline, loads the current clip with enough merged repeats to cover its slot, and switches at the deadline; live **Engine Status** reports the active slot's clip path, and **Live Preview** follows it. A frequency-only **Engine Configuration** change resets the current slot deadline without reloading the clip; a playlist change restarts at the first clip with a fresh slot.

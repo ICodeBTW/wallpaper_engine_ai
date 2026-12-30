@@ -49,3 +49,7 @@ If the concept you need isn't in the glossary yet, that's a signal: either you'r
 If your output contradicts an existing ADR, surface it explicitly rather than silently overriding:
 
 > _Contradicts ADR-0007 (event-sourced orders), but worth reopening because…_
+
+## Superseding ADRs
+
+When a decision changes, write a new ADR, describe the old approach inline in its Considered Options, and delete the old ADR. Do not cite the deleted ADR number in the new ADR.
