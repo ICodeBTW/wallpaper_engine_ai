@@ -745,7 +745,6 @@ dependencies = [
  "tiny_http",
  "wayland-client",
  "wayland-egl",
- "wayland-protocols-wlr",
 ]
 
 [[package]]
