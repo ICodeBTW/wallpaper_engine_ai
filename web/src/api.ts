@@ -60,7 +60,7 @@ export function tokenizedUrl(path: string): string {
 }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(tokenizedUrl(path), init);
+  const response = await fetch(tokenizedUrl(path), { cache: 'no-store', ...init });
   const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
     const error = typeof data.error === 'string' ? data.error : `HTTP ${response.status}`;
@@ -69,8 +69,11 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export function mediaUrl(index: number): string {
-  return tokenizedUrl(`/api/clips/${index}/media`);
+export function mediaUrl(index: number, version?: string): string {
+  const url = new URL(`/api/clips/${index}/media`, window.location.origin);
+  url.searchParams.set('token', token);
+  if (version) url.searchParams.set('v', version);
+  return url.toString();
 }
 
 export function findClip(clips: ClipInfo[], path: string | null): ClipInfo | undefined {

@@ -116,7 +116,11 @@ impl SettingsServer {
         let token = self.session.token.clone();
         *handle = Some(thread::spawn(move || {
             while let Ok(request) = server.recv() {
-                handle_request(request, &state, &token);
+                // Each request runs on its own thread so a long-lived Wallpaper
+                // Clip stream cannot block status polling and other API calls.
+                let state = Arc::clone(&state);
+                let token = token.clone();
+                thread::spawn(move || handle_request(request, &state, &token));
             }
         }));
     }
@@ -276,7 +280,8 @@ pub(super) fn respond_json<T: Serialize>(request: Request, status: u16, body: &T
     let data = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
     let response = Response::from_data(data)
         .with_status_code(status)
-        .with_header(header("Content-Type", "application/json"));
+        .with_header(header("Content-Type", "application/json"))
+        .with_header(header("Cache-Control", "no-store"));
     let _ = request.respond(response);
 }
 

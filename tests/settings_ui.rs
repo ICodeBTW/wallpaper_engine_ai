@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -398,6 +399,47 @@ fn api_clips_lists_playable_clips_and_clip_stream_supports_ranges() {
 }
 
 #[test]
+fn slow_clip_stream_does_not_block_api_status() {
+    let (dir, config) = temp_config("concurrent-media", "");
+    let clip = dir.join("large.mp4");
+    fs::write(&clip, vec![0u8; 16 * 1024 * 1024]).unwrap();
+    let clips = vec![ClipInfo {
+        index: 0,
+        name: "large.mp4".to_string(),
+        path: clip.to_string_lossy().into_owned(),
+    }];
+    let server = start_server_with_state(
+        config,
+        EngineStatus {
+            playable_clip_count: 1,
+            skipped_files: Vec::new(),
+            current_clip: Some(clip.to_string_lossy().into_owned()),
+        },
+        clips,
+        None,
+    );
+    let port = server.port();
+    let token = server.token().to_string();
+
+    // Open a byte-range request and leave it unread so the response writer
+    // stalls on the full socket buffer.
+    let mut stalled = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let raw_request = format!(
+        "GET /api/clips/0/media?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nRange: bytes=0-\r\n\r\n"
+    );
+    stalled.write_all(raw_request.as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(200));
+
+    let status = request(port, "GET", &format!("/api/status?token={token}"), None);
+    assert_eq!(status.status, 200);
+    let body: Value = serde_json::from_str(&status.body).unwrap();
+    assert_eq!(body["current_clip"], clip.to_string_lossy().as_ref());
+
+    drop(stalled);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn api_system_returns_host_session_and_performance() {
     let (dir, config) = temp_config("system", "");
     let server = start_server(config, EngineStatus::default());
@@ -524,6 +566,12 @@ fn api_status_returns_engine_status_json() {
 
     let response = request(port, "GET", &format!("/api/status?token={token}"), None);
     assert_eq!(response.status, 200);
+    assert!(
+        response
+            .headers
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store")
+    );
     let body: Value = serde_json::from_str(&response.body).unwrap();
     assert_eq!(body["playable_clip_count"], 2);
     assert_eq!(body["skipped_files"][0], "corrupt.mp4");

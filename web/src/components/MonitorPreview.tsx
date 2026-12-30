@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { findClip, mediaUrl, type ClipInfo } from '../api';
 
@@ -11,15 +11,10 @@ export function MonitorPreview({ currentClip, clips }: MonitorPreviewProps) {
   const reduceMotion = useReducedMotion();
   const clip = findClip(clips, currentClip);
   const clipIndex = clip ? clip.index : -1;
-  const [failedIndex, setFailedIndex] = useState<number | null>(null);
+  const clipPath = clip?.path ?? '';
+  const [failedClip, setFailedClip] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (clipIndex >= 0 && failedIndex !== null && failedIndex !== clipIndex) {
-      setFailedIndex(null);
-    }
-  }, [clipIndex, failedIndex]);
-
-  const showVideo = clipIndex >= 0 && failedIndex !== clipIndex;
+  const showVideo = clipIndex >= 0 && failedClip !== clipPath;
 
   return (
     <div className="relative mx-auto w-full max-w-[330px] select-none px-4 pt-5 pb-3">
@@ -33,7 +28,7 @@ export function MonitorPreview({ currentClip, clips }: MonitorPreviewProps) {
           <AnimatePresence initial={false}>
             {showVideo ? (
               <motion.div
-                key={clipIndex}
+                key={`${clipIndex}:${clipPath}`}
                 initial={{ opacity: 0 }}
                 animate={{ opacity: 1 }}
                 exit={{ opacity: 0 }}
@@ -41,14 +36,14 @@ export function MonitorPreview({ currentClip, clips }: MonitorPreviewProps) {
                 className="absolute inset-0"
               >
                 <video
-                  src={mediaUrl(clipIndex)}
+                  src={mediaUrl(clipIndex, clipPath)}
                   autoPlay
                   muted
                   loop
                   playsInline
                   preload="auto"
                   aria-label={`Live Preview of ${clip?.name ?? 'Wallpaper Clip'}`}
-                  onError={() => setFailedIndex(clipIndex)}
+                  onError={() => setFailedClip(clipPath)}
                   className="h-full w-full object-cover"
                 />
               </motion.div>
@@ -73,7 +68,7 @@ export function MonitorPreview({ currentClip, clips }: MonitorPreviewProps) {
                   <path d="M8 20.5h8M12 16.5v4" strokeLinecap="round" />
                 </svg>
                 <p className="text-[11px] leading-relaxed text-ink-400">
-                  {failedIndex === clipIndex
+                  {failedClip === clipPath
                     ? 'Preview unavailable in this browser.'
                     : 'No Wallpaper Clip playing.'}
                 </p>
