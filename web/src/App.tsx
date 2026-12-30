@@ -23,6 +23,8 @@ export default function App() {
   const [liveError, setLiveError] = useState<string | null>(null);
 
   const [clipDir, setClipDir] = useState('');
+  const [selectedClip, setSelectedClip] = useState('');
+  const [folderClips, setFolderClips] = useState<string[]>([]);
   const [mute, setMute] = useState(true);
   const [fitMode, setFitMode] = useState<FitMode>('cover');
   const [changeFrequency, setChangeFrequency] = useState(3600);
@@ -50,6 +52,7 @@ export default function App() {
     try {
       const config = await api<EngineConfiguration>('/api/config');
       setClipDir(config.clip_dir ?? '');
+      setSelectedClip(config.clip ?? '');
       setMute(config.mute);
       setFitMode(config.fit_mode);
       setChangeFrequency(config.change_frequency);
@@ -67,6 +70,20 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [loadConfig, refresh]);
 
+  useEffect(() => {
+    const dir = clipDir.trim();
+    if (!dir) {
+      setFolderClips([]);
+      return;
+    }
+    const handle = window.setTimeout(() => {
+      api<{ clips: string[] }>(`/api/clip-folder?path=${encodeURIComponent(dir)}`)
+        .then((result) => setFolderClips(result.clips))
+        .catch(() => setFolderClips([]));
+    }, 250);
+    return () => window.clearTimeout(handle);
+  }, [clipDir]);
+
   const handleSave = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setSaveState({ kind: 'saving', message: 'Saving…' });
@@ -76,6 +93,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           clip_dir: clipDir.trim() || null,
+          clip: selectedClip.trim() || null,
           mute,
           fit_mode: fitMode,
           change_frequency: changeFrequency,
@@ -170,6 +188,9 @@ export default function App() {
             <ConfigurationCard
               clipDir={clipDir}
               onClipDirChange={setClipDir}
+              selectedClip={selectedClip}
+              onSelectedClipChange={setSelectedClip}
+              folderClips={folderClips}
               mute={mute}
               onMuteChange={setMute}
               fitMode={fitMode}

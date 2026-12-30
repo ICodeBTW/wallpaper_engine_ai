@@ -94,3 +94,4 @@ A Rust daemon (`wallpaper-engine daemon`) connects to the Wayland compositor via
 - libmpv requires `LC_NUMERIC` to be `C`; pure Rust does not change the locale, so no `setlocale` call is needed.
 - The build now fetches crates from crates.io and is no longer offline.
 - This sandbox cannot reach the live Wayland compositor or session bus, so final visual and tray verification must happen on the user's desktop.
+- A later **Selected Clip** feature adds optional `clip=<filename>` to the **Engine Configuration** so one **Wallpaper Clip** from the **Clip Folder** can play instead of the whole folder; see `.scratch/selected-clip/spec.md`.

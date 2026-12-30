@@ -236,6 +236,7 @@ fit_mode=cover
 
     let update = serde_json::json!({
         "clip_dir": "/tmp/new clips",
+        "clip": "beach.mp4",
         "mute": false,
         "fit_mode": "cover",
         "change_frequency": 7200
@@ -253,12 +254,14 @@ fit_mode=cover
     assert_eq!(read.status, 200);
     let body: Value = serde_json::from_str(&read.body).unwrap();
     assert_eq!(body["clip_dir"], "/tmp/new clips");
+    assert_eq!(body["clip"], "beach.mp4");
     assert_eq!(body["mute"], false);
     assert_eq!(body["fit_mode"], "cover");
     assert_eq!(body["change_frequency"], 7200);
 
     let saved = fs::read_to_string(&config).unwrap();
     assert!(saved.contains("clip_dir=/tmp/new clips\n"));
+    assert!(saved.contains("clip=beach.mp4\n"));
     assert!(saved.contains("mute=false\n"));
     assert!(saved.contains("fit_mode=cover\n"));
     assert!(saved.contains("change_frequency=7200\n"));
@@ -303,6 +306,51 @@ fit_mode=cover
             .contains("change_frequency=7200\n"),
         "a zero Change Frequency must leave the Engine Configuration unchanged"
     );
+
+    let invalid_clip = request(
+        port,
+        "POST",
+        &format!("/api/config?token={token}"),
+        Some(
+            "{\"clip_dir\":\"/tmp/x\",\"clip\":\"bad\\nclip.mp4\",\"mute\":true,\"fit_mode\":\"cover\",\"change_frequency\":3600}",
+        ),
+    );
+    assert_eq!(invalid_clip.status, 400);
+    assert!(
+        fs::read_to_string(&config)
+            .unwrap()
+            .contains("clip=beach.mp4\n"),
+        "a multi-line Selected Clip must leave the Engine Configuration unchanged"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn api_clip_folder_lists_candidate_clips() {
+    let (dir, config) = temp_config("clip-folder", "");
+    let folder = dir.join("clips");
+    fs::create_dir_all(folder.join("nested")).unwrap();
+    fs::write(folder.join("b.mp4"), b"clip").unwrap();
+    fs::write(folder.join("a.mkv"), b"clip").unwrap();
+    fs::write(folder.join("notes.txt"), b"notes").unwrap();
+    fs::write(folder.join(".hidden.mp4"), b"clip").unwrap();
+    let body = format!("clip_dir={}\n", folder.display());
+    fs::write(&config, &body).unwrap();
+    let server = start_server(config, EngineStatus::default());
+    let port = server.port();
+    let token = server.token().to_string();
+
+    assert_eq!(request(port, "GET", "/api/clip-folder", None).status, 401);
+    let response = request(
+        port,
+        "GET",
+        &format!("/api/clip-folder?token={token}"),
+        None,
+    );
+    assert_eq!(response.status, 200);
+    let body: Value = serde_json::from_str(&response.body).unwrap();
+    assert_eq!(body["clips"], serde_json::json!(["a.mkv", "b.mp4"]));
 
     let _ = fs::remove_dir_all(&dir);
 }

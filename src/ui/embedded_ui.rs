@@ -41,6 +41,10 @@ dd { margin: 0; word-break: break-all; }
 <button id="browser-use" type="button">Use This Folder</button>
 </div>
 <div class="row">
+<label for="clip">Selected Clip</label>
+<input id="clip" name="clip" type="text" placeholder="All clips in the folder">
+</div>
+<div class="row">
 <label for="mute">Mute</label>
 <input id="mute" name="mute" type="checkbox">
 </div>
@@ -71,6 +75,7 @@ dd { margin: 0; word-break: break-all; }
 const token = new URLSearchParams(location.search).get('token') || '';
 const configForm = document.getElementById('config');
 const clipDir = document.getElementById('clip_dir');
+const clip = document.getElementById('clip');
 const mute = document.getElementById('mute');
 const fitMode = document.getElementById('fit_mode');
 const saveState = document.getElementById('save-state');
@@ -95,6 +100,7 @@ async function loadConfig() {
   try {
     const config = await api('/api/config');
     clipDir.value = config.clip_dir || '';
+    clip.value = config.clip || '';
     mute.checked = !!config.mute;
     fitMode.value = config.fit_mode || 'cover';
   } catch (err) {
@@ -167,6 +173,7 @@ configForm.addEventListener('submit', async (event) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         clip_dir: clipDir.value || null,
+        clip: clip.value.trim() || null,
         mute: mute.checked,
         fit_mode: fitMode.value,
       }),

@@ -325,6 +325,7 @@ fn get_string(mpv: *mut mpv_sys::mpv_handle, name: &CStr) -> Option<String> {
 
 struct Config {
     clip_dir: Option<PathBuf>,
+    clip: Option<String>,
     mute: bool,
     fit_mode: FitMode,
     change_frequency: u64,
@@ -365,6 +366,8 @@ pub fn default_config_path() -> Option<PathBuf> {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct EngineConfiguration {
     pub clip_dir: Option<String>,
+    #[serde(default)]
+    pub clip: Option<String>,
     pub mute: bool,
     pub fit_mode: FitMode,
     #[serde(default = "default_change_frequency")]
@@ -379,6 +382,7 @@ pub fn read_engine_configuration(path: &Path) -> EngineConfiguration {
         clip_dir: config
             .clip_dir
             .map(|dir| dir.to_string_lossy().into_owned()),
+        clip: config.clip,
         mute: config.mute,
         fit_mode: config.fit_mode,
         change_frequency: config.change_frequency,
@@ -393,12 +397,22 @@ pub fn write_engine_configuration(path: &Path, config: &EngineConfiguration) -> 
     {
         return Err("clip_dir must be a single line".to_string());
     }
+    if let Some(clip) = &config.clip
+        && (clip.contains('\n') || clip.contains('\r'))
+    {
+        return Err("clip must be a single line".to_string());
+    }
     if config.change_frequency == 0 {
         return Err("change_frequency must be at least 1 second".to_string());
     }
     let mut contents = String::new();
     if let Some(clip_dir) = &config.clip_dir {
         contents.push_str(&format!("clip_dir={clip_dir}\n"));
+    }
+    if let Some(clip) = &config.clip
+        && !clip.is_empty()
+    {
+        contents.push_str(&format!("clip={clip}\n"));
     }
     contents.push_str(&format!("mute={}\n", config.mute));
     contents.push_str(&format!("fit_mode={}\n", config.fit_mode.as_str()));
@@ -446,6 +460,7 @@ pub fn expand_home(value: &str) -> PathBuf {
 fn load_config(path: &Path) -> Config {
     let mut config = Config {
         clip_dir: None,
+        clip: None,
         mute: true,
         fit_mode: FitMode::Cover,
         change_frequency: DEFAULT_CHANGE_FREQUENCY,
@@ -478,6 +493,9 @@ fn load_config(path: &Path) -> Config {
                 } else {
                     config.clip_dir = Some(expand_home(value));
                 }
+            }
+            "clip" => {
+                config.clip = (!value.is_empty()).then(|| value.to_string());
             }
             "mute" => match value {
                 "false" | "no" | "0" => config.mute = false,
@@ -559,6 +577,16 @@ fn scan_clip_folder(dir: &Path) -> ClipScan {
     scan
 }
 
+/// Candidate **Wallpaper Clips** in a **Clip Folder**, by filename, in
+/// **Wallpaper Playlist** order. Used by the **Engine Settings UI** picker.
+pub fn clip_folder_candidates(dir: &Path) -> Vec<String> {
+    scan_clip_folder(dir)
+        .clips
+        .iter()
+        .map(|path| file_name(path))
+        .collect()
+}
+
 /// # Safety
 /// `config_path`, if non-null, must be a valid NUL-terminated C string.
 unsafe fn resolve_config_path(config_path: *const c_char) -> Option<PathBuf> {
@@ -582,6 +610,29 @@ fn clips_from_config(path: &Path, config: &Config) -> ClipScan {
         return ClipScan::default();
     };
     let scan = scan_clip_folder(dir);
+    if let Some(selected) = &config.clip {
+        let selected_path = scan
+            .clips
+            .iter()
+            .find(|clip| clip.file_name() == Some(OsStr::new(selected)))
+            .cloned();
+        return match selected_path {
+            Some(clip) => ClipScan {
+                clips: vec![clip],
+                skipped: Vec::new(),
+            },
+            None => {
+                log_warn(&format!(
+                    "Selected Clip '{selected}' is not a playable candidate in {}; leaving render surface transparent",
+                    dir.display()
+                ));
+                ClipScan {
+                    clips: Vec::new(),
+                    skipped: vec![selected.clone()],
+                }
+            }
+        };
+    }
     if scan.clips.is_empty() {
         log_warn(&format!(
             "no candidate Wallpaper Clips in {}; leaving render surface transparent",

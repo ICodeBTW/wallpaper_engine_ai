@@ -294,6 +294,125 @@ fn sorted_playlist_loops_seamlessly_and_skips_bad_files() {
 }
 
 #[test]
+fn selected_clip_plays_only_that_clip() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config(
+        "selected.conf",
+        &format!("{}clip=b.mp4\n", clip_dir_line("sorted")),
+    );
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null(), "a valid Selected Clip should initialize");
+    let status = unsafe { engine_status(engine) };
+    assert_eq!(status.playable_clip_count, 1);
+
+    for frame in 0..20 {
+        assert_eq!(
+            classify(&render_next_frame(engine)),
+            "red",
+            "frame {frame} should come from the Selected Clip"
+        );
+    }
+    let status = unsafe { engine_status(engine) };
+    unsafe { we_engine_destroy(engine) };
+    assert!(
+        status
+            .current_clip
+            .as_deref()
+            .is_some_and(|path| path.ends_with("b.mp4")),
+        "Engine Status should report the Selected Clip, got {:?}",
+        status.current_clip
+    );
+}
+
+#[test]
+fn empty_selection_plays_whole_clip_folder() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config(
+        "selected-empty.conf",
+        &format!("{}clip=\nchange_frequency=1\n", clip_dir_line("sorted")),
+    );
+    let engine = create_from_config(&config);
+    assert!(
+        !engine.is_null(),
+        "empty clip should play the whole Clip Folder"
+    );
+    assert_eq!(classify(&render_next_frame(engine)), "gray");
+
+    let mut saw_red = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_red && Instant::now() < deadline {
+        saw_red = classify(&render_next_frame(engine)) == "red";
+    }
+    unsafe { we_engine_destroy(engine) };
+    assert!(saw_red, "empty clip should not narrow playback to one clip");
+}
+
+#[test]
+fn unusable_selected_clip_falls_back_transparently() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    for (name, selected) in [
+        ("selected-missing.conf", "nope.mp4"),
+        ("selected-corrupt.conf", "corrupt.mp4"),
+        ("selected-unsupported.conf", "notes.txt"),
+    ] {
+        let config = write_config(
+            name,
+            &format!("{}clip={selected}\n", clip_dir_line("sorted")),
+        );
+        assert!(
+            create_from_config(&config).is_null(),
+            "{name}: an unusable Selected Clip should stay transparent instead of widening to the Clip Folder"
+        );
+        let (status, clips) = engine_snapshot_from_config(&config);
+        assert_eq!(status.playable_clip_count, 0);
+        assert!(clips.is_empty());
+        assert!(
+            status.skipped_files.contains(&selected.to_string()),
+            "{name}: Engine Status should report the unusable Selected Clip, got {:?}",
+            status.skipped_files
+        );
+    }
+}
+
+#[test]
+fn live_reload_switches_selected_clip_and_clears_it() {
+    let _guard = ENGINE_LOCK.lock().unwrap();
+    let config = write_config(
+        "selected-reload.conf",
+        &format!("{}change_frequency=1\n", clip_dir_line("sorted")),
+    );
+    let engine = create_from_config(&config);
+    assert!(!engine.is_null());
+    assert_eq!(classify(&render_next_frame(engine)), "gray");
+
+    thread::sleep(Duration::from_millis(50));
+    fs::write(&config, format!("{}clip=c.mp4\n", clip_dir_line("sorted"))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_blue = false;
+    while !saw_blue && Instant::now() < deadline {
+        saw_blue = classify(&render_next_frame(engine)) == "blue";
+    }
+    assert!(saw_blue, "live reload should switch to the Selected Clip");
+
+    thread::sleep(Duration::from_millis(50));
+    fs::write(
+        &config,
+        format!("{}change_frequency=1\n", clip_dir_line("sorted")),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_gray = false;
+    while !saw_gray && Instant::now() < deadline {
+        saw_gray = classify(&render_next_frame(engine)) == "gray";
+    }
+    unsafe { we_engine_destroy(engine) };
+    assert!(
+        saw_gray,
+        "clearing clip live should return to the whole Clip Folder"
+    );
+}
+
+#[test]
 fn single_clip_folder_loops_seamlessly() {
     let _guard = ENGINE_LOCK.lock().unwrap();
     let config = write_config("single.conf", &clip_dir_line("single"));
