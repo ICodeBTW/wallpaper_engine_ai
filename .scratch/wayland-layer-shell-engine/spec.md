@@ -87,7 +87,7 @@ A Rust daemon (`wallpaper-engine daemon`) connects to the Wayland compositor via
 
 ## Further Notes
 
-- This feature supersedes `.scratch/plasma-video-wallpaper/` (the Plasma KPackage plugin, C++ QML shim, and CMake build).
+- This feature supersedes the retired Plasma KPackage plugin, C++ QML shim, and CMake build.
 - `smithay-client-toolkit` is used with `default-features = false, features = ["calloop"]` to avoid the `xkbcommon` dependency.
 - `libmpv2::Mpv` always calls `mpv_initialize` before a render context can be created, which caused repeated frames at the **Loop Boundary**; the engine therefore uses `libmpv2-sys` generated bindings for both render paths and creates the render context before `mpv_initialize`.
 - `ksni`'s `assume_sni_available(true)` covers a tray host that starts after the daemon.
