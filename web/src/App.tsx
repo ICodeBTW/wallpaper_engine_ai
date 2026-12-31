@@ -84,6 +84,11 @@ export default function App() {
     return () => window.clearTimeout(handle);
   }, [clipDir]);
 
+  const handleClipDirChange = (value: string) => {
+    setClipDir(value);
+    setSelectedClip('');
+  };
+
   const handleSave = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setSaveState({ kind: 'saving', message: 'Saving…' });
@@ -187,7 +192,7 @@ export default function App() {
           <motion.div variants={cardVariants} className="min-w-0">
             <ConfigurationCard
               clipDir={clipDir}
-              onClipDirChange={setClipDir}
+              onClipDirChange={handleClipDirChange}
               selectedClip={selectedClip}
               onSelectedClipChange={setSelectedClip}
               folderClips={folderClips}

@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -68,6 +69,18 @@ struct PlayableClip {
     duration: f64,
 }
 
+static NEXT_ENGINE_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_engine_revision() -> u64 {
+    NEXT_ENGINE_REVISION.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileSignature {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
 struct Engine {
     mpv: *mut mpv_sys::mpv_handle,
     render: *mut mpv_sys::mpv_render_context,
@@ -77,7 +90,9 @@ struct Engine {
     config_mtime: Option<SystemTime>,
     last_config_poll: Instant,
     clips: Vec<PathBuf>,
+    file_signatures: Vec<FileSignature>,
     playable_clips: Vec<PlayableClip>,
+    probe_skipped: Vec<String>,
     skipped_files: Vec<String>,
     playable_clip_count: usize,
     mute: bool,
@@ -87,6 +102,7 @@ struct Engine {
     slot_deadline: Option<Instant>,
     slot_repeats: usize,
     playing: bool,
+    revision: u64,
 }
 
 impl Drop for Engine {
@@ -142,22 +158,28 @@ impl Engine {
         }
         // Refresh **Engine Status** from the latest scan and probe even when
         // the resolved **Wallpaper Clip** list is unchanged, so fixing a
-        // corrupt clip or adding an unsupported file updates the UI.
+        // corrupt clip or adding an unsupported file updates the UI. Re-probe
+        // only when the clip list or its files actually changed; a **Mute**,
+        // **Fit Mode**, or **Change Frequency** edit reuses the existing probe
+        // instead of blocking the render thread on a fresh libmpv probe.
         let clips_changed = scan.clips != self.clips;
         let frequency_changed = config.change_frequency != self.change_frequency;
-        let probe = probe_clips(&scan.clips);
-        let ProbeResult {
-            playable,
-            skipped: probe_skipped,
-        } = probe;
-        self.skipped_files = merge_skipped(scan.skipped, probe_skipped);
-        self.playable_clip_count = playable.len();
-        self.playable_clips = playable;
+        let files_changed = scan.signatures != self.file_signatures;
+        if clips_changed || files_changed {
+            let ProbeResult {
+                playable,
+                skipped: probe_skipped,
+            } = probe_clips(&scan.clips);
+            self.playable_clip_count = playable.len();
+            self.playable_clips = playable;
+            self.probe_skipped = probe_skipped;
+            self.file_signatures = scan.signatures;
+        }
+        self.skipped_files = merge_skipped(scan.skipped, self.probe_skipped.clone());
         self.change_frequency = config.change_frequency;
-        // A **Wallpaper Playlist** rebuild re-probes the **Clip Folder** and
-        // restarts the slots, so it only runs when the resolved clip list
-        // actually changed; a **Mute**, **Fit Mode**, or **Change Frequency**
-        // edit leaves playback uninterrupted.
+        // A **Wallpaper Playlist** rebuild restarts the slots, so it only runs
+        // when the resolved clip list actually changed; a **Mute**, **Fit
+        // Mode**, or **Change Frequency** edit leaves playback uninterrupted.
         if clips_changed {
             self.clips = scan.clips;
             self.playing = self.start_playlist();
@@ -170,6 +192,7 @@ impl Engine {
                 self.reset_slot_deadline();
             }
         }
+        self.revision = next_engine_revision();
     }
 
     fn start_playlist(&mut self) -> bool {
@@ -178,6 +201,7 @@ impl Engine {
             stop_playback(self.mpv);
             self.slot_index = 0;
             self.slot_deadline = None;
+            self.revision = next_engine_revision();
             return false;
         }
         if self.playable_clips.len() == 1 {
@@ -188,6 +212,7 @@ impl Engine {
             if !loaded {
                 log_warn("failed to load the Wallpaper Playlist");
             }
+            self.revision = next_engine_revision();
             return loaded;
         }
         self.slot_index = 0;
@@ -196,6 +221,7 @@ impl Engine {
 
     fn load_current_slot(&mut self) -> bool {
         let Some(clip) = self.playable_clips.get(self.slot_index).cloned() else {
+            self.revision = next_engine_revision();
             return false;
         };
         let repeats = slot_repeats(clip.duration, self.change_frequency);
@@ -205,6 +231,7 @@ impl Engine {
         if !loaded {
             log_warn("failed to load the next Wallpaper Clip");
         }
+        self.revision = next_engine_revision();
         loaded
     }
 
@@ -232,6 +259,7 @@ impl Engine {
         }
         self.slot_index = (self.slot_index + 1) % self.playable_clips.len();
         self.load_current_slot();
+        self.revision = next_engine_revision();
     }
 
     fn reload_and_has_frame(&mut self) -> bool {
@@ -528,6 +556,7 @@ fn load_config(path: &Path) -> Config {
 #[derive(Default)]
 struct ClipScan {
     clips: Vec<PathBuf>,
+    signatures: Vec<FileSignature>,
     skipped: Vec<String>,
 }
 
@@ -537,15 +566,18 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-fn scan_clip_folder(dir: &Path) -> ClipScan {
+fn scan_clip_folder(dir: &Path, report_skips: bool) -> ClipScan {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) => {
-            log_warn(&format!("cannot open Clip Folder {}: {err}", dir.display()));
+            if report_skips {
+                log_warn(&format!("cannot open Clip Folder {}: {err}", dir.display()));
+            }
             return ClipScan::default();
         }
     };
     let mut scan = ClipScan::default();
+    let mut files: Vec<(PathBuf, FileSignature)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name();
@@ -553,12 +585,24 @@ fn scan_clip_folder(dir: &Path) -> ClipScan {
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                if report_skips {
+                    log_warn(&format!("skipping {name}: not a regular file"));
+                    scan.skipped.push(name.into_owned());
+                }
+                continue;
+            }
+        };
+        if metadata.is_dir() {
             continue;
         }
-        if !path.is_file() {
-            log_warn(&format!("skipping {name}: not a regular file"));
-            scan.skipped.push(name.into_owned());
+        if !metadata.is_file() {
+            if report_skips {
+                log_warn(&format!("skipping {name}: not a regular file"));
+                scan.skipped.push(name.into_owned());
+            }
             continue;
         }
         let ext = path
@@ -567,20 +611,34 @@ fn scan_clip_folder(dir: &Path) -> ClipScan {
             .unwrap_or("")
             .to_ascii_lowercase();
         if !SUPPORTED_EXTENSIONS.contains(&ext.as_str()) {
-            log_warn(&format!("skipping {name}: unsupported extension '.{ext}'"));
-            scan.skipped.push(name.into_owned());
+            if report_skips {
+                log_warn(&format!("skipping {name}: unsupported extension '.{ext}'"));
+                scan.skipped.push(name.into_owned());
+            }
             continue;
         }
-        scan.clips.push(path);
+        files.push((
+            path,
+            FileSignature {
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            },
+        ));
     }
-    scan.clips.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    files.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
+    scan.clips.reserve(files.len());
+    scan.signatures.reserve(files.len());
+    for (path, signature) in files {
+        scan.clips.push(path);
+        scan.signatures.push(signature);
+    }
     scan
 }
 
 /// Candidate **Wallpaper Clips** in a **Clip Folder**, by filename, in
 /// **Wallpaper Playlist** order. Used by the **Engine Settings UI** picker.
 pub fn clip_folder_candidates(dir: &Path) -> Vec<String> {
-    scan_clip_folder(dir)
+    scan_clip_folder(dir, false)
         .clips
         .iter()
         .map(|path| file_name(path))
@@ -609,7 +667,7 @@ fn clips_from_config(path: &Path, config: &Config) -> ClipScan {
         ));
         return ClipScan::default();
     };
-    let scan = scan_clip_folder(dir);
+    let scan = scan_clip_folder(dir, true);
     if let Some(selected) = &config.clip {
         let selected_path = scan
             .clips
@@ -617,10 +675,23 @@ fn clips_from_config(path: &Path, config: &Config) -> ClipScan {
             .find(|clip| clip.file_name() == Some(OsStr::new(selected)))
             .cloned();
         return match selected_path {
-            Some(clip) => ClipScan {
-                clips: vec![clip],
-                skipped: Vec::new(),
-            },
+            Some(clip_path) => {
+                let signature = scan
+                    .signatures
+                    .iter()
+                    .zip(scan.clips.iter())
+                    .find(|(_, clip)| *clip == &clip_path)
+                    .map(|(signature, _)| signature.clone())
+                    .unwrap_or(FileSignature {
+                        len: 0,
+                        modified: None,
+                    });
+                ClipScan {
+                    clips: vec![clip_path],
+                    signatures: vec![signature],
+                    skipped: Vec::new(),
+                }
+            }
             None => {
                 log_warn(&format!(
                     "Selected Clip '{selected}' is not a playable candidate in {}; leaving render surface transparent",
@@ -628,6 +699,7 @@ fn clips_from_config(path: &Path, config: &Config) -> ClipScan {
                 ));
                 ClipScan {
                     clips: Vec::new(),
+                    signatures: Vec::new(),
                     skipped: vec![selected.clone()],
                 }
             }
@@ -656,6 +728,7 @@ struct EngineSpec {
     config_path: Option<PathBuf>,
     config_mtime: Option<SystemTime>,
     clips: Vec<PathBuf>,
+    signatures: Vec<FileSignature>,
     skipped: Vec<String>,
     mute: bool,
     fit_mode: FitMode,
@@ -668,6 +741,7 @@ impl EngineSpec {
             config_path: None,
             config_mtime: None,
             clips: vec![clip],
+            signatures: Vec::new(),
             skipped: Vec::new(),
             mute: true,
             fit_mode: FitMode::Cover,
@@ -684,6 +758,7 @@ impl EngineSpec {
                 config_path: None,
                 config_mtime: None,
                 clips: Vec::new(),
+                signatures: Vec::new(),
                 skipped: Vec::new(),
                 mute: true,
                 fit_mode: FitMode::Cover,
@@ -699,6 +774,7 @@ impl EngineSpec {
             config_path: Some(path),
             config_mtime: mtime,
             clips: scan.clips,
+            signatures: scan.signatures,
             skipped: scan.skipped,
             mute: config.mute,
             fit_mode: config.fit_mode,
@@ -953,7 +1029,7 @@ unsafe fn create_engine(spec: &EngineSpec, gl_context: Option<GlContext>) -> *mu
         playable,
         skipped: probe_skipped,
     } = probe_clips(&spec.clips);
-    let skipped = merge_skipped(spec.skipped.clone(), probe_skipped);
+    let skipped = merge_skipped(spec.skipped.clone(), probe_skipped.clone());
     if playable.is_empty() {
         log_warn("no playable Wallpaper Clips found; leaving render surface transparent");
         return ptr::null_mut();
@@ -978,7 +1054,9 @@ unsafe fn create_engine(spec: &EngineSpec, gl_context: Option<GlContext>) -> *mu
         config_mtime: spec.config_mtime,
         last_config_poll: Instant::now(),
         clips: spec.clips.clone(),
+        file_signatures: spec.signatures.clone(),
         playable_clips: playable,
+        probe_skipped,
         skipped_files: skipped,
         playable_clip_count: playable_count,
         mute: spec.mute,
@@ -988,6 +1066,7 @@ unsafe fn create_engine(spec: &EngineSpec, gl_context: Option<GlContext>) -> *mu
         slot_deadline: None,
         slot_repeats: 0,
         playing: false,
+        revision: next_engine_revision(),
     };
 
     for (name, value) in engine_options(spec.mute, spec.fit_mode, gl) {
@@ -1051,6 +1130,7 @@ unsafe fn create_engine(spec: &EngineSpec, gl_context: Option<GlContext>) -> *mu
     };
     engine.dimensions = dimensions;
     engine.playing = true;
+    engine.revision = next_engine_revision();
     Box::into_raw(Box::new(engine)) as *mut c_void
 }
 
@@ -1083,6 +1163,22 @@ pub unsafe fn engine_clips(engine: *mut c_void) -> Vec<ui::ClipInfo> {
         .enumerate()
         .map(|(index, clip)| clip_info(index, &clip.path))
         .collect()
+}
+
+/// A monotonically increasing revision for the engine's **Engine Status**
+/// and playable **Wallpaper Clips**, used by the daemon to refresh its UI
+/// snapshot only when they change.
+///
+/// # Safety
+/// `engine` must be a live handle returned by a `we_engine_*` create function,
+/// or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn we_engine_revision(engine: *mut c_void) -> u64 {
+    if engine.is_null() {
+        return 0;
+    }
+    let engine = unsafe { &*(engine as *const Engine) };
+    engine.revision
 }
 
 /// The **Engine Status** and playable **Wallpaper Clips** of the **Engine

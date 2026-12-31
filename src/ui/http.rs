@@ -193,20 +193,19 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
 
     match (method.as_str(), path) {
         ("GET", "/api/status") => {
-            let status = state
-                .ui
-                .lock()
-                .map(|ui| ui.status.clone())
-                .unwrap_or_default();
-            respond_json(request, 200, &status);
+            let data = match state.ui.lock() {
+                Ok(ui) => serde_json::to_vec(&ui.status).unwrap_or_else(|_| b"{}".to_vec()),
+                Err(_) => b"{}".to_vec(),
+            };
+            respond_json_bytes(request, 200, data);
         }
         ("GET", "/api/clips") => {
-            let clips = state
-                .ui
-                .lock()
-                .map(|ui| ui.clips.clone())
-                .unwrap_or_default();
-            respond_json(request, 200, &serde_json::json!({"clips": clips}));
+            let data = match state.ui.lock() {
+                Ok(ui) => serde_json::to_vec(&ClipsResponse { clips: &ui.clips })
+                    .unwrap_or_else(|_| b"{\"clips\":[]}".to_vec()),
+                Err(_) => b"{\"clips\":[]}".to_vec(),
+            };
+            respond_json_bytes(request, 200, data);
         }
         ("GET", "/api/system") => {
             let fps = state.ui.lock().map(|ui| ui.fps).unwrap_or(0.0);
@@ -262,7 +261,7 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
                 .filter(|dir| !dir.is_empty())
                 .map(|dir| clip_folder_candidates(&expand_home(&dir)))
                 .unwrap_or_default();
-            respond_json(request, 200, &serde_json::json!({"clips": clips}));
+            respond_json(request, 200, &ClipNamesResponse { clips: &clips });
         }
         _ => {
             if (method == "GET" || method == "HEAD") && !path.starts_with("/api/") {
@@ -272,6 +271,16 @@ fn handle_request(mut request: Request, state: &ServerState, token: &str) {
             }
         }
     }
+}
+
+#[derive(Serialize)]
+struct ClipsResponse<'a> {
+    clips: &'a [ClipInfo],
+}
+
+#[derive(Serialize)]
+struct ClipNamesResponse<'a> {
+    clips: &'a [String],
 }
 
 const MAX_CONFIG_BODY: usize = 64 * 1024;
@@ -293,6 +302,10 @@ fn authorized(params: &[(String, String)], token: &str) -> bool {
 
 pub(super) fn respond_json<T: Serialize>(request: Request, status: u16, body: &T) {
     let data = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    respond_json_bytes(request, status, data);
+}
+
+fn respond_json_bytes(request: Request, status: u16, data: Vec<u8>) {
     let response = Response::from_data(data)
         .with_status_code(status)
         .with_header(header("Content-Type", "application/json"))
