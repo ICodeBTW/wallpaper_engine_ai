@@ -33,6 +33,7 @@ use wallpaper_engine_ai::{
     config_mtime, default_config_path, engine_clips, engine_snapshot_from_config, engine_status,
     is_plasma_session, log_warn, we_engine_create_from_config_gl, we_engine_destroy,
     we_engine_has_frame, we_engine_is_playing, we_engine_render_gl, we_engine_resize,
+    we_engine_revision,
 };
 
 const SURFACE_NAMESPACE: &str = "wallpaper-engine";
@@ -236,6 +237,8 @@ struct Daemon {
     status_refreshed: bool,
     /// Config mtime the last config-based status refresh used.
     status_refreshed_config_mtime: Option<SystemTime>,
+    /// Engine pointer and revision the published status/clips were read at.
+    status_engine: Option<(usize, u64)>,
     last_poll: Instant,
     last_render: Instant,
     fps_window_start: Instant,
@@ -370,6 +373,7 @@ pub fn run() -> Result<(), String> {
         ui_state,
         status_refreshed: false,
         status_refreshed_config_mtime: None,
+        status_engine: None,
         last_poll: Instant::now(),
         last_render: Instant::now(),
         fps_window_start: Instant::now(),
@@ -529,6 +533,11 @@ impl Daemon {
         if let Some(engine) = engine {
             // SAFETY: the engine lives in a Renderer owned by the daemon and is
             // only read from the daemon thread.
+            let identity = (engine as usize, unsafe { we_engine_revision(engine) });
+            if self.status_engine == Some(identity) {
+                return;
+            }
+            self.status_engine = Some(identity);
             let status = unsafe { engine_status(engine) };
             let clips = unsafe { engine_clips(engine) };
             if let Ok(mut ui) = self.ui_state.lock() {
@@ -537,6 +546,7 @@ impl Daemon {
             }
             return;
         }
+        self.status_engine = None;
         let mtime = self.config_path.as_deref().and_then(config_mtime);
         if self.status_refreshed && self.status_refreshed_config_mtime == mtime {
             return;

@@ -1,15 +1,21 @@
 use std::env;
 use std::fs;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use serde::Serialize;
 
 use crate::is_plasma_session;
 
+static HOST: OnceLock<HostInfo> = OnceLock::new();
+static SESSION: OnceLock<SessionSystemInfo> = OnceLock::new();
+static CLOCK_TICKS: OnceLock<f64> = OnceLock::new();
+static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+
 #[derive(Clone, Debug, Serialize)]
-pub(super) struct SystemInfo {
-    host: HostInfo,
-    session: SessionSystemInfo,
+pub(super) struct SystemInfo<'a> {
+    host: &'a HostInfo,
+    session: &'a SessionSystemInfo,
     performance: PerformanceInfo,
 }
 
@@ -43,17 +49,15 @@ pub(super) struct CpuSampler {
 }
 
 impl CpuSampler {
-    fn cpu_percent(&mut self) -> f64 {
+    fn cpu_percent(&mut self, ticks: u64) -> f64 {
         let now = Instant::now();
-        let Some(ticks) = process_cpu_ticks() else {
-            return 0.0;
-        };
         let percent = match self.last {
             Some((previous_time, previous_ticks)) => {
                 let elapsed = now.duration_since(previous_time).as_secs_f64();
                 let delta_ticks = ticks.saturating_sub(previous_ticks);
                 if elapsed > 0.0 {
-                    let clock_ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+                    let clock_ticks = *CLOCK_TICKS
+                        .get_or_init(|| unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64);
                     (delta_ticks as f64 / clock_ticks / elapsed * 100.0).max(0.0)
                 } else {
                     0.0
@@ -66,30 +70,39 @@ impl CpuSampler {
     }
 }
 
-pub(super) fn collect(fps: f64, sampler: &mut CpuSampler) -> SystemInfo {
+struct ProcessStat {
+    cpu_ticks: u64,
+    threads: usize,
+}
+
+pub(super) fn collect(fps: f64, sampler: &mut CpuSampler) -> SystemInfo<'static> {
     let host = host_info();
     let session = session_info();
-    let (rss_bytes, threads) = process_memory_and_threads();
+    let stat = process_stat();
+    let (cpu_percent, threads) = match stat {
+        Some(stat) => (sampler.cpu_percent(stat.cpu_ticks), stat.threads),
+        None => (0.0, 0),
+    };
     SystemInfo {
         host,
         session,
         performance: PerformanceInfo {
             fps: if fps.is_finite() { fps } else { 0.0 },
-            cpu_percent: sampler.cpu_percent(),
-            rss_bytes,
+            cpu_percent,
+            rss_bytes: process_rss_bytes(),
             threads,
         },
     }
 }
 
-fn host_info() -> HostInfo {
-    HostInfo {
+fn host_info() -> &'static HostInfo {
+    HOST.get_or_init(|| HostInfo {
         distro: distro_name(),
         kernel: fs::read_to_string("/proc/sys/kernel/osrelease")
             .map(|value| value.trim().to_string())
             .unwrap_or_default(),
         arch: env::consts::ARCH.to_string(),
-    }
+    })
 }
 
 fn distro_name() -> String {
@@ -122,7 +135,20 @@ struct SessionDescriptor {
     note: &'static str,
 }
 
-fn session_info() -> SessionSystemInfo {
+fn session_info() -> &'static SessionSystemInfo {
+    SESSION.get_or_init(|| {
+        let descriptor = session_descriptor();
+        SessionSystemInfo {
+            desktop: descriptor.desktop,
+            compositor: descriptor.compositor,
+            surface_layer: descriptor.surface_layer.to_string(),
+            has_drawback: descriptor.has_drawback,
+            note: descriptor.note.to_string(),
+        }
+    })
+}
+
+fn session_descriptor() -> SessionDescriptor {
     let current_desktop = env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let session_desktop = env::var("XDG_SESSION_DESKTOP").unwrap_or_default();
     let desktop_raw = if !current_desktop.is_empty() {
@@ -138,7 +164,7 @@ fn session_info() -> SessionSystemInfo {
     let sway = env::var_os("SWAYSOCK").is_some() || lower.contains("sway");
     let plasma = is_plasma_session();
     let mutter = lower.contains("gnome") || lower.contains("mutter");
-    let descriptor = if plasma {
+    if plasma {
         SessionDescriptor {
             desktop: "KDE Plasma".to_string(),
             compositor: "KWin".to_string(),
@@ -186,48 +212,34 @@ fn session_info() -> SessionSystemInfo {
             has_drawback: false,
             note: "The Background Surface is used; compositor-specific stacking may vary.",
         }
-    };
-    SessionSystemInfo {
-        desktop: descriptor.desktop,
-        compositor: descriptor.compositor,
-        surface_layer: descriptor.surface_layer.to_string(),
-        has_drawback: descriptor.has_drawback,
-        note: descriptor.note.to_string(),
     }
 }
 
-fn process_cpu_ticks() -> Option<u64> {
+fn process_stat() -> Option<ProcessStat> {
     let stat = fs::read_to_string("/proc/self/stat").ok()?;
-    let fields = stat.rsplit_once(')')?.1.split_whitespace();
-    let tokens: Vec<&str> = fields.collect();
-    let utime = tokens.get(11)?.parse::<u64>().ok()?;
-    let stime = tokens.get(12)?.parse::<u64>().ok()?;
-    Some(utime.saturating_add(stime))
+    let rest = stat.rsplit_once(')')?.1;
+    let mut fields = rest.split_whitespace();
+    let utime = fields.nth(11)?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
+    let threads = fields.nth(4)?.parse::<usize>().ok()?;
+    Some(ProcessStat {
+        cpu_ticks: utime.saturating_add(stime),
+        threads,
+    })
 }
 
-fn process_memory_and_threads() -> (u64, usize) {
-    let Ok(status) = fs::read_to_string("/proc/self/status") else {
-        return (0, 0);
+fn process_rss_bytes() -> u64 {
+    let Ok(statm) = fs::read_to_string("/proc/self/statm") else {
+        return 0;
     };
-    let mut rss_bytes = 0;
-    let mut threads = 0;
-    for line in status.lines() {
-        if let Some(value) = line.strip_prefix("VmRSS:") {
-            if let Some(kb) = value
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                rss_bytes = kb * 1024;
-            }
-        } else if let Some(value) = line.strip_prefix("Threads:")
-            && let Some(count) = value
-                .split_whitespace()
-                .next()
-                .and_then(|value| value.parse::<usize>().ok())
-        {
-            threads = count;
-        }
-    }
-    (rss_bytes, threads)
+    let Some(pages) = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u64>().ok())
+    else {
+        return 0;
+    };
+    let page_size =
+        *PAGE_SIZE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64);
+    pages.saturating_mul(page_size)
 }
